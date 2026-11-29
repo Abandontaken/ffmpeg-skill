@@ -16,7 +16,7 @@ from array import array
 from fractions import Fraction
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from _common.emit import die, note, refuse, warn
-from _common.runner import ffmpeg_failure_extra, refuse_denied_input, STATE, dry_run_input_pending, register_plan_input, require_tool, run, run_analysis, still_input_args
+from _common.runner import ffmpeg_failure_extra, refuse_denied_input, STATE, dry_run_input_pending, planned_input, register_plan_input, require_tool, run, run_analysis, still_input_args
 
 # The streams probe() describes, as stream specifiers: its `video` is the first picture that is not
 # a cover (`V`), its `audio` the first sound stream. Without a -map, FFmpeg picks the largest
@@ -132,6 +132,17 @@ MEDIA_EXT = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".ts", ".mts", ".m
              ".png", ".jpg", ".jpeg", ".webp"} | AUDIO_MEDIA_EXT
 
 
+def seek_args(path: str, at: float) -> "Tuple[List[str], List[str]]":
+    """The input and output options of a decode of `path` from `at`: an input seek, and on a
+    demuxer that seeks by timestamp (decision.seek_margin) one that starts earlier and an output
+    seek that drops the margin. An MPEG-TS window read from a mid-GOP landing decoded nothing."""
+    from _common.decision import seek_margin
+    fmt = run([require_tool("ffprobe"), "-v", "error", "-show_entries", "format=format_name", "-of", "csv=p=0", path],
+              quiet=True, check=False).stdout if at > 0 else ""
+    m = seek_margin({"format": (fmt or "").strip()}, at, 0.0)
+    return (["-ss", f"{at - m:.6f}"] if at > 0 else []), (["-ss", f"{m:.6f}"] if m > 0 else [])
+
+
 def decode_gray_frames(path: str, fps: float, width: int, height: int, *, start: float = 0.0,
                        seconds: "Optional[float]" = None, check: bool = True) -> "List[bytes]":
     """Decode `path` to raw 8-bit grayscale frames at a low `fps`/`width`x`height`, one ffmpeg
@@ -140,10 +151,8 @@ def decode_gray_frames(path: str, fps: float, width: int, height: int, *, start:
     but at 1.18.0's resolutions (tens of pixels a side, a few fps) a whole shot is a few KB, so
     piping raw frames through Python stays cheap and needs no extra dependency."""
     ffmpeg = require_tool("ffmpeg")
-    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
-    if start:
-        cmd += ["-ss", f"{start:.3f}"]
-    cmd += ["-i", path]
+    pre, post = seek_args(path, start)
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", *pre, "-i", path, *post]
     if seconds is not None:
         cmd += ["-t", f"{max(0.0, seconds):.3f}"]
     cmd += ["-map", f"0:{PROBED_VIDEO}", "-vf", f"fps={fps:g},scale={width}:{height}:flags=area,format=gray",
@@ -526,6 +535,16 @@ def probe(path: str, role: str = "input", *, required: bool = True, advise_deint
             "language": (a.get("tags") or {}).get("language"),
             "title": (a.get("tags") or {}).get("title"),
         } for n, a in enumerate(s for s in streams if s.get("codec_type") == "audio")]
+    if fmt.get("format_name") in ("nut", "flv", "mpegts"):
+        # NUT and FLV state no stream length, MPEG-TS one from a PES timestamp several AAC frames
+        # before the sound's end (#762): each stream ends where its last packet does
+        ends = _packet_ends(ffprobe, path, fmt)
+        for key, s in (("video", video), ("audio", audio)):
+            start = (out.get(key) or {}).get("start_time")
+            if s and start is not None and ends.get(s.get("index"), start) > start:
+                out[key]["duration"] = round(ends[s["index"]] - start, 6)
+        if ends and not any(_to_float(s.get("duration")) for s in streams):  # NUT's is its last pts, not a length
+            out["duration"] = round(max(ends.values()) - (out["start_time"] or 0.0), 6)
     if role == "input" and out.get("video") and out["video"].get("codec") \
             and os.path.splitext(path)[1].lower() not in _STILL_EXT:
         # a still (an overlay's logo, an insert card) is not a second picture source (#412 review)
@@ -560,7 +579,7 @@ def probe(path: str, role: str = "input", *, required: bool = True, advise_deint
         "chapter_times": [(round(_to_float(c.get("start_time")) or 0.0, 2), round(_to_float(c.get("end_time")) or 0.0, 2))
                           for c in (raw.get("chapters") or [])],
     }
-    return out
+    return planned_input(path, out) if role == "input" else out
 
 
 _CARRY: Dict[str, Dict[str, Any]] = {}
@@ -1037,6 +1056,26 @@ def analyze_levels(path: str, seconds: float = 20.0) -> Dict[str, Any]:
         "note": ("flat, low-contrast, desaturated picture tagged as SDR: probably a Log profile (S-Log/V-Log/C-Log). "
                  "Apply the camera's conversion LUT with color.py --lut" if looks_log else "contrast and saturation look like normal display-referred SDR"),
     }
+
+
+def _packet_ends(ffprobe: str, path: str, fmt: Dict[str, Any]) -> Dict[int, float]:
+    """Where each stream's packets end (the largest pts plus duration) in the file's last 10 s, by
+    stream index; {} when the file states no length or the read fails."""
+    start, length = _to_float(fmt.get("start_time")) or 0.0, _to_float(fmt.get("duration"))
+    if length is None:
+        return {}
+    proc = run([ffprobe, "-v", "error", "-read_intervals", "%.3f%%" % max(0.0, start + length - 10.0), "-show_entries",
+                "packet=stream_index,pts_time,duration_time", "-of", "csv=p=0", path], quiet=True, check=False)
+    ends: Dict[int, float] = {}
+    for line in (proc.stdout or "").splitlines() if proc.returncode == 0 else ():
+        try:
+            index, pts, dur = line.split(",")[:3]
+            index, end = int(index), float(pts) + (float(dur) if dur not in ("", "N/A") else 0.0)
+        except ValueError:
+            continue
+        if math.isfinite(end):
+            ends[index] = max(end, ends.get(index, end))
+    return ends
 
 
 def _tag_seconds(value: Any) -> "Optional[float]":

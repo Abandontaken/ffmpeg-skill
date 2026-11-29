@@ -20,7 +20,7 @@ import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fixtures import MediaFixtures, OUT, ROOT, SCRIPTS, TONES, _no_fontconfig, script, sh, tiny_clip  # noqa: E402
+from _fixtures import aac_track_samples, MediaFixtures, OUT, ROOT, SCRIPTS, TONES, _no_fontconfig, integrated_lufs, script, sh, tiny_clip  # noqa: E402
 from _common import font_for_script, probe, shell_quote  # noqa: E402
 
 
@@ -266,6 +266,81 @@ class OrchestrationTests(MediaFixtures):
         self.assertEqual(len(again["snap"]["clips"]), 2)
         self.assertEqual(again["snap"]["clips"][0]["source"], "cache")
 
+    def test_render_preview_is_the_whole_project_small_and_never_the_final(self):
+        """#581 part 2: --preview renders every stage at the project's own frame, so the captions are
+        laid out as the final's, then writes a small fast copy with the short side at 540 beside the
+        output, preview: true, and never the final itself; a flag it cannot honour is refused."""
+        src = OUT / "render_preview_src.mp4"
+        sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30",
+           "-f", "lavfi", "-i", "sine=f=440:r=48000", "-t", "4", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+           "-shortest", src)
+        cues = OUT / "render_preview_cues.txt"
+        cues.write_text("0:00 0:02 Hello there\n0:02 0:03 Second line\n", encoding="utf-8")
+        final = OUT / "render_preview_final.mp4"
+        final.unlink(missing_ok=True)
+        proj = OUT / "render_preview.json"
+        proj.write_text(json.dumps({"output": str(final), "frame": {"aspect": "9:16", "width": 720}, "fit": {"fit": "crop"},
+                                    "clips": [{"src": str(src), "in": 0.5, "out": 3.5}],
+                                    "captions": {"text": str(cues)}}), encoding="utf-8")
+        planned, previewed = (json.loads(script("render.py", proj, *extra, "--dry-run", "--json").stdout)
+                              for extra in ([], ["--preview"]))
+        norm = lambda d: [re.sub(r"\S*_work_\d+_\w+", "W", re.sub(r"-preset \S+ ", "", c))  # noqa: E731
+                          for c in d["commands"] if c.startswith("[dry-run] $")]
+        # the stages are the final's own commands (only the encoder preset is the fast one), then the small copy
+        self.assertEqual(norm(previewed)[:-1], norm(planned))
+        self.assertIn("scale=540:-2", norm(previewed)[-1])
+        doc = json.loads(script("render.py", proj, "--preview", "--json").stdout)
+        self.assertEqual((doc["preview"], doc["output"]), (True, str(OUT / "render_preview_final_preview.mp4")))
+        self.assertFalse(final.exists(), "a preview wrote the final output")
+        got = probe(doc["output"])
+        self.assertEqual((got["video"]["width"], got["video"]["height"]), (540, 960))
+        self.assertTrue(got["audio"])
+        self.assertLess(abs(got["duration"] - 3.0), 0.1, got["duration"])
+        self.assertIn("preview", doc["stages"])
+        for extra in (["--stop-after", "fit"], ["--export-timeline", str(OUT / "render_preview.otio")]):
+            err = json.loads(script("render.py", proj, "--preview", *extra, "--json", expect_fail=True).stdout)["error"]
+            self.assertIn("--preview", err["message"])
+
+    def test_render_preview_refuses_compare_project_before_anything_runs(self):
+        """#581 part 2 with #442 phase 4: --compare-project checks a full-size delivered render, and a
+        preview is a small one no check runs on, so the pair is refused before any stage, dry runs included."""
+        proj, old = OUT / "render_preview_cmp.json", OUT / "render_preview_cmp_old.json"
+        for p in (proj, old):
+            p.write_text(json.dumps({"output": str(OUT / "render_preview_cmp.mp4"),
+                                     "clips": [{"src": str(OUT / "render_preview_cmp_src.mp4")}]}), encoding="utf-8")
+        for extra in ([], ["--dry-run"]):
+            res = script("render.py", proj, "--preview", "--compare-project", old, *extra, "--json", expect_fail=True)
+            doc = json.loads(res.stdout)
+            self.assertEqual(doc["error"]["kind"], "input")
+            self.assertIn("--compare-project", doc["error"]["message"])
+            self.assertIn("full-size", doc["error"]["message"])
+            self.assertEqual(doc["commands"], [])
+
+    def test_render_dry_run_states_each_clips_speed_and_crop(self):
+        """#581 part 2: a dashboard shows "clip 0: 1.5x, crop x=438" without parsing ffmpeg lines.
+        The dry run's fit stage reads a cut that is not written yet, so its window comes from fit.py's
+        own dry run of the clip's picture; the real run's from the stage itself, and they agree."""
+        src = OUT / "render_decisions_src.mp4"
+        sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30",
+           "-t", "4", "-c:v", "libx264", "-preset", "ultrafast", src)
+        proj = OUT / "render_decisions.json"
+        proj.write_text(json.dumps({"output": str(OUT / "render_decisions.mp4"), "frame": {"aspect": "9:16", "width": 360},
+                                    "fit": {"fit": "crop"}, "clips": [{"src": str(src), "in": 0.5, "out": 3.5, "speed": 1.5}]}),
+                        encoding="utf-8")
+        plan = json.loads(script("render.py", proj, "--dry-run", "--json").stdout)
+        clip = plan["clips"][0]
+        self.assertEqual((clip["clip"], clip["speed_factor"]), (0, 1.5), clip)
+        self.assertEqual({k: clip["crop"][k] for k in ("x", "width", "source_width")}, {"x": 438, "width": 404, "source_width": 1280})
+        real = json.loads(script("render.py", proj, "--fast", "--json").stdout)["clips"][0]
+        self.assertAlmostEqual(real["speed_factor"], 1.5, places=2)
+        self.assertEqual(real["crop"], clip["crop"])
+        # several clips: each is framed by join.py, which states no window; each speed is still its own
+        two = OUT / "render_decisions_two.json"
+        two.write_text(json.dumps({"output": str(OUT / "render_decisions_two.mp4"), "frame": {"aspect": "9:16", "width": 360},
+                                   "clips": [{"src": str(src), "in": 0, "out": 2, "speed": 2}, {"src": str(src)}]}), encoding="utf-8")
+        plan = json.loads(script("render.py", two, "--dry-run", "--json").stdout)
+        self.assertEqual([(c["speed_factor"], c["crop"]) for c in plan["clips"]], [(2.0, None), (1.0, None)])
+
     def test_render_without_snap_builds_the_same_command_as_before(self):
         proj = OUT / "nosnap_project.json"
         proj.write_text(json.dumps({
@@ -292,6 +367,12 @@ class OrchestrationTests(MediaFixtures):
         self.assertEqual(len(join_cmd), 1, data["commands"])
         self.assertNotIn("libx264", join_cmd[0])
         self.assertTrue(any("clip00.wav does not exist yet" in c for c in data["commands"]), data["commands"])
+        # a project with no transition still crossfades 0.5 s: join.py's own default became none
+        # (#681), and render.py names the project's fade to it (and passes no --duration with none)
+        proj.write_text(json.dumps({"output": str(OUT / "render_pending_audio.wav"),
+                                    "clips": [{"src": str(self.mic), "in": "0.5", "out": "2"}, {"src": str(self.mic)}]}), encoding="utf-8")
+        data = json.loads(script("render.py", proj, "--dry-run", "--json").stdout)
+        self.assertEqual(len([c for c in data["commands"] if "acrossfade=" in c]), 1, data["commands"])
         # a trimmed video clip (clip00.mp4, pending) next to an untrimmed .wav is the audio/video
         # mix the real run refuses: the plan refuses it too, for that reason, not as an audio join
         # that cannot fill render's joined.mp4
@@ -486,14 +567,7 @@ class OrchestrationTests(MediaFixtures):
                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", path)
             return path
 
-        def track_samples(path):
-            packets = json.loads(sh("ffprobe", "-v", "error", "-ignore_editlist", "1", "-select_streams", "a:0", "-show_entries",
-                                    "packet=duration:packet_side_data=discard_padding", "-of", "json", path).stdout)["packets"]
-            # the end of the track is a short last packet (6.1), a short one that also states the
-            # samples dropped from its frame (9.0), or a full one that states them (9.1, #659): a
-            # packet holds the smaller of its duration and its 1024-sample frame less the drop
-            return sum(min(int(p["duration"]), 1024 - sum(int(s.get("discard_padding", 0)) for s in p.get("side_data_list", [])))
-                       for p in packets) - 1024
+        track_samples = aac_track_samples
 
         def frames(path):
             return int(sh("ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
@@ -560,18 +634,22 @@ class OrchestrationTests(MediaFixtures):
     # ------------------------------------------------------------ 1.18.0: --switch energy / --edl
     def _loud_cams(self):
         """Two cameras on one reference timeline: camA loud 0-6s / quiet 6-12s, camB the reverse
-        -- --switch energy should pick camA for the first half and camB for the second."""
+        -- --switch energy should pick camA for the first half and camB for the second.
+
+        Both hear one scene (the same seeded noise in irregular bursts), each 6 dB louder in its
+        own half, so the alignment finds 0 s (#659). The earlier pair shared no sound (a 440 Hz
+        tone each, loud and quiet swapped): the alignment put camB 6.017 s late, lining up the two
+        loud halves, and the late picks were a tie between two equally quiet tones that an
+        encoder change decided (FFmpeg 9.1 picked camA from 10.25 s)."""
         camA = OUT / "mc_energy_a.mp4"
         camB = OUT / "mc_energy_b.mp4"
         if not camA.exists():
-            sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
-               "-i", "testsrc2=size=160x90:rate=30", "-f", "lavfi",
-               "-i", "aevalsrc='0.8*sin(2*PI*440*t)*lt(t\\,6)+0.01*sin(2*PI*440*t)*gt(t\\,6)':s=48000",
-               "-t", "12", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", camA)
-            sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
-               "-i", "testsrc2=size=160x90:rate=30,hue=h=90", "-f", "lavfi",
-               "-i", "aevalsrc='0.01*sin(2*PI*440*t)*lt(t\\,6)+0.8*sin(2*PI*440*t)*gt(t\\,6)':s=48000",
-               "-t", "12", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", camB)
+            for path, hue, first, second in ((camA, "", 1, 0.5), (camB, ",hue=h=90", 0.5, 1)):
+                sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                   "-i", f"testsrc2=size=160x90:rate=30{hue}", "-f", "lavfi",
+                   "-i", "anoisesrc=seed=7:color=pink:sample_rate=48000:amplitude=0.5",
+                   "-af", f"volume='(0.1+0.9*lt(mod(1.3*t*t\\,1)\\,0.2))*if(lt(t\\,6)\\,{first}\\,{second})':eval=frame",
+                   "-t", "12", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", path)
         return camA, camB
 
     def test_multicam_switch_energy_picks_the_loudest_camera(self):
@@ -580,6 +658,7 @@ class OrchestrationTests(MediaFixtures):
         data = json.loads(script("multicam.py", camA, camB, "--switch", "energy", "--min-shot", "1",
                                  "--fast", "-o", out, "--json").stdout)
         self.assertEqual(data["switch_mode"], "energy")
+        self.assertAlmostEqual(data["offsets_seconds"][1], 0.0, delta=0.05, msg="the fixture's cameras share a timeline")
         cams_by_time = {}
         for s, e, c in data["cuts"]:
             cams_by_time[(s + e) / 2] = c
@@ -1508,8 +1587,8 @@ class OrchestrationTests(MediaFixtures):
         script("render.py", self.src, "--template", "reels", "--cues", self.cues,
                "--write-project", proj, "-o", OUT / "ip_out.mp4", "--json")
 
-        def presets(project, *extra):
-            doc = json.loads(script("render.py", project, "--dry-run", "--json", *extra).stdout)
+        def presets(project, *extra):  # --staged: fused (#357), the export is the only encode
+            doc = json.loads(script("render.py", project, "--dry-run", "--json", "--staged", *extra).stdout)
             x264 = [re.search(r"-preset (\S+)", c).group(1) for c in doc["commands"] if "-c:v libx264" in c]
             return doc.get("intermediate_preset"), x264
 
@@ -2312,11 +2391,14 @@ class OrchestrationTests(MediaFixtures):
         """1.11.0: SKILL.md is the file every session loads, so its size is a real per-run cost.
         The two-tier split (long-form prose in references/gotchas.md, one line plus an anchor
         here) brought it from 362 lines / 37.8 KB to under this ceiling; a new rule belongs in a
-        references/ file with a one-line pointer, not in an ever-growing SKILL.md."""
+        references/ file with a one-line pointer, not in an ever-growing SKILL.md. #687: the ceiling
+        was 220 lines and 30,000 bytes until the table kept only the rows whose command is not the
+        obvious one (the rest are in references/requests.md); it came down to 175 lines / 14.8 KB, and
+        the ceiling came down with it so the table cannot grow back."""
         text = (ROOT / "SKILL.md").read_text(encoding="utf-8")
         lines, size = len(text.splitlines()), len(text.encode("utf-8"))
-        self.assertLessEqual(lines, 220, f"SKILL.md is {lines} lines; move detail to references/")
-        self.assertLessEqual(size, 30000, f"SKILL.md is {size} bytes; move detail to references/")
+        self.assertLessEqual(lines, 180, f"SKILL.md is {lines} lines; move detail to references/")
+        self.assertLessEqual(size, 16_000, f"SKILL.md is {size} bytes; move detail to references/")
         gotchas = (ROOT / "references" / "gotchas.md").read_text(encoding="utf-8")
         # every "details:" pointer resolves to a real heading in the file it names
         for anchor in re.findall(r"references/gotchas\.md#([a-z0-9-]+)", text):
@@ -2329,6 +2411,144 @@ class OrchestrationTests(MediaFixtures):
             with self.subTest(script=name):
                 out = script(name, "--help").stdout
                 self.assertIn("usage:", out)
+
+
+class OnePassRenderTests(MediaFixtures):
+    """#357: a template render of one uncut clip is encoded once (fit, captions and loudness read into
+    the export's command), equivalent to the staged render; anything else renders stage by stage, and
+    the result's render_path_reason says why."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.flat = OUT / "onepass_flat.mp4"  # a flat picture: the captions are the only pixels that differ from it
+        sh("ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x606060:s=1280x720:r=30:d=4",
+           "-f", "lavfi", "-i", f"aevalsrc='{TONES}':s=48000:d=4", "-c:v", "libx264", "-preset", "veryfast",
+           "-pix_fmt", "yuv420p", "-c:a", "aac", cls.flat)
+        cls.flat_cues = OUT / "onepass_cues.txt"
+        cls.flat_cues.write_text("0:00-0:02 One pass renders this line\n0:02-0:04 And this one, a little longer\n", encoding="utf-8")
+
+    @staticmethod
+    def _encodes(doc):
+        return [c for c in doc["commands"] if re.search(r"-c:v (?!copy)", c)]
+
+    def _caption_box(self, path, t):
+        """The box of the pixels that differ from the flat background at `t` (#547's bbox)."""
+        sys.path.insert(0, str(SCRIPTS))
+        from _common.placement import bbox
+        frame = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(t), "-i", str(path), "-frames:v", "1", "-f", "rawvideo",
+                                "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout[:1080 * 1920]
+        return bbox(bytes(255 if abs(v - frame[0]) > 24 else 0 for v in frame), 1080, 1920)
+
+    def test_a_template_render_is_one_encode_equivalent_to_the_staged_render(self):
+        docs = {}
+        for path in ("fused", "staged"):
+            work = OUT / f"onepass_work_{path}"
+            shutil.rmtree(work, ignore_errors=True)
+            docs[path] = json.loads(script("render.py", "--template", "reels", self.flat, "--cues", self.flat_cues,
+                                           "-o", OUT / f"onepass_{path}.mp4", "--work", work, "--json",
+                                           *(["--staged"] if path == "staged" else [])).stdout)
+        fused, staged = docs["fused"], docs["staged"]
+        self.assertEqual((fused["render_path"], fused["render_path_reason"]), ("fused", None))
+        self.assertEqual((staged["render_path"], staged["render_path_reason"]), ("staged", "staged_requested"))
+        self.assertEqual(len(self._encodes(fused)), 1, fused["commands"])
+        self.assertGreaterEqual(len(self._encodes(staged)), 3, staged["commands"])
+        self.assertTrue(fused["verified"] and staged["verified"])
+        self.assertEqual(fused["stages"], staged["stages"])
+        self.assertIsNone(fused["intermediate_preset"], "no stage encoded an intermediate")
+        self.assertIn("loudness", [v.get("stage") for v in fused["verification"]], "the loudness stage's check, on the delivery")
+        self.assertEqual(fused["caption"], staged["caption"])
+        a, b = (probe(str(OUT / f"onepass_{p}.mp4")) for p in ("fused", "staged"))
+        for key in ("width", "height", "fps", "nb_frames"):
+            self.assertEqual(a["video"][key], b["video"][key], key)
+        self.assertEqual(a["stream_counts"], b["stream_counts"])
+        self.assertAlmostEqual(a["duration"], b["duration"], delta=0.03)
+        self.assertAlmostEqual(integrated_lufs(OUT / "onepass_fused.mp4"), integrated_lufs(OUT / "onepass_staged.mp4"), delta=0.5)
+        # the captions are laid out against the frame fit plans: the same ASS, drawn in the same place.
+        # The karaoke word lengths are read from the sound: the source's here, an AAC re-encode of it there
+        ass = [(OUT / f"onepass_work_{p}" / "captioned.ass").read_text(encoding="utf-8") for p in ("fused", "staged")]
+        self.assertEqual(*(re.sub(r"\\kf\d+", r"\\kf", text) for text in ass))
+        for got, want in zip(*(map(int, re.findall(r"\\kf(\d+)", text)) for text in ass)):
+            self.assertLessEqual(abs(got - want), 2)
+        for t in (1.0, 3.0):
+            box_f, box_s = self._caption_box(OUT / "onepass_fused.mp4", t), self._caption_box(OUT / "onepass_staged.mp4", t)
+            self.assertIsNotNone(box_f)
+            for got, want in zip(box_f, box_s):
+                self.assertLessEqual(abs(got - want), 2, (t, box_f, box_s))
+        ssim = sh("ffmpeg", "-nostats", "-i", OUT / "onepass_fused.mp4", "-i", OUT / "onepass_staged.mp4",
+                  "-lavfi", "ssim", "-f", "null", "-").stderr
+        self.assertGreaterEqual(float(re.search(r"All:([0-9.]+)", ssim).group(1)), 0.98)
+        self.assertEqual(Path(fused["caption_srt"]).read_text(encoding="utf-8"), Path(staged["caption_srt"]).read_text(encoding="utf-8"))
+        plan = json.loads(script("render.py", "--template", "reels", self.flat, "--cues", self.flat_cues, "-o", OUT / "onepass_plan.mp4",
+                                 "--work", "onepass_relative_work", "--dry-run", "--json", cwd=OUT).stdout)  # a relative --work too
+        self.assertEqual((plan["render_path"], len(self._encodes(plan))), ("fused", 1), "the plan is the one command")
+
+    def test_every_reason_for_the_staged_path_is_named(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from _fixtures import make_multistream
+        subs = make_multistream(OUT / "onepass_subs.mkv", subtitle=True)
+        tracks = make_multistream(OUT / "onepass_tracks.mp4")
+        base = {"clips": [{"src": str(self.flat)}], "frame": {"aspect": "9:16", "fit": "crop"},
+                "loudness": {"lufs": -14}, "export": {"preset": "reels"}}
+
+        def reason(name, change=None, *extra, src=None):
+            proj = json.loads(json.dumps(base))
+            if src:
+                proj["clips"] = [{"src": str(src)}]
+            proj.update(change or {})
+            proj["output"] = str(OUT / f"onepass_r_{name}.mp4")
+            path = OUT / f"onepass_r_{name}.json"
+            path.write_text(json.dumps(proj), encoding="utf-8")
+            return script("render.py", path, "--dry-run", "--json", *extra)
+
+        cases = {
+            "staged_requested": ({}, ["--staged"]), "cache": ({}, ["--cache", OUT / "onepass_cache"]),
+            "stop_after": ({}, ["--stop-after", "export"]), "preview": ({}, ["--preview"]), "no_encoding_export": ({"export": {"preset": "copy"}}, []),
+            "export_not_a_platform_preset": ({"export": {"preset": "h265"}}, []),
+            "clips_cut_or_joined": ({"clips": [{"src": str(self.flat), "in": 0, "out": 2}]}, []),
+            "silence_stage": ({"silence": {"threshold": -40}}, []),
+            "graphics_stage": ({"graphics": [{"template": "lower-third", "name": "A", "start": 0, "end": 1}]}, []),
+            "overlays_stage": ({"overlays": [{"text": "hi"}]}, []), "audio_stage": ({"audio": {"gain": 1}}, []),
+            "audiogram_stage": ({"audiogram": {"background": "black"}}, []),
+            "fit_not_one_picture_chain": ({"fit": {"duration": 3, "method": "trim"}}, []),
+            "fit_changes_frame_rate": ({"frame": {"aspect": "9:16", "fit": "crop", "fps": 25}}, []),
+        }
+        for name, (change, extra) in cases.items():
+            with self.subTest(reason=name):
+                doc = json.loads(reason(name, change, *extra).stdout)
+                self.assertEqual((doc.get("render_path"), doc.get("render_path_reason")), ("staged", name), doc.get("error"))
+        for name, src in (("source_variable_frame_rate", self.vfr), ("source_rotated_or_anamorphic", self.rot),
+                          ("source_hdr", self.hdr), ("source_subtitle_or_data_streams", subs),
+                          ("source_several_audio_tracks", tracks)):
+            with self.subTest(reason=name):
+                doc = json.loads(reason(name, None, src=src).stdout)
+                self.assertEqual((doc.get("render_path"), doc.get("render_path_reason")), ("staged", name), doc.get("error"))
+        with self.subTest(reason="loudness_not_planned"):  # loudness.py refuses a silent track; the staged path runs it
+            silent = OUT / "onepass_silent.mp4"
+            sh("ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=gray:s=320x240:r=30:d=2", "-f", "lavfi",
+               "-i", "anullsrc=r=48000:cl=mono", "-t", "2", "-c:v", "libx264", "-c:a", "aac", silent)
+            proc = reason("silent", None, src=silent)
+            self.assertEqual(json.loads(proc.stdout)["render_path_reason"], "loudness_not_planned")
+            self.assertIn("render path: staged (loudness_not_planned)", proc.stderr)
+        # a stage whose plan does not read into one chain, or that refused: emoji drawn as PNG overlays are
+        # inputs of their own (only where libass draws no colour, so the plans are given here)
+        sys.path.insert(0, str(SCRIPTS))
+        import render
+        work = OUT / "onepass_unit"
+        work.mkdir(exist_ok=True)
+        for name, script_name, command in (
+                ("fit_not_planned", "fit.py", None), ("captions_not_planned", "caption.py", None),
+                ("captions_not_one_picture_chain", "caption.py", ["ffmpeg", "-i", "x", "-i", "e.png", "-filter_complex", "[0:v][1:v]overlay", "o"])):
+            with self.subTest(reason=name):
+                def planned(script_, argv, command=command, script_name=script_name, **spec):
+                    if script_ == script_name:
+                        return None if command is None else {"command": command}
+                    return {"command": ["ffmpeg", "-i", "x", "-vf", "null", "o"]}
+                with unittest.mock.patch.object(render, "stage_recipe", planned), unittest.mock.patch.object(render, "sh") as export:
+                    why, _ = render.render_fused(str(self.flat), work, ".mp4", {"aspect": "9:16"}, ["--aspect", "9:16"],
+                                                 ["--text", str(self.flat_cues)], None, [], str(work / "o.mp4"))
+                self.assertEqual(why, name)
+                export.assert_not_called()
 
 
 class DemoGalleryTests(unittest.TestCase):
@@ -2602,22 +2822,23 @@ class CommonFacadeTests(unittest.TestCase):
         self.assertEqual(runner.__file__, before)
         self.assertTrue(callable(_common.emit) and callable(_common.probe))
 
-    def test_an_aac_track_is_written_with_the_older_coder_from_ffmpeg_9_1(self):
-        """#659: FFmpeg 9.1 made a new coder the AAC encoder's default and it never returns on some
-        sound (mono at 192k behind 0.1 s or 2.5 s of silence: `sync.py --replace-audio` ran to its
-        time limit on Windows, a file of 48 bytes). Every command passes run(), which from 9.1 on
-        names the coder that was the default before; older builds get the command they always got,
-        and a command that names a coder keeps it."""
+    def test_an_aac_track_names_the_coder_that_ends_from_ffmpeg_9_1(self):
+        """#659: FFmpeg 9.1's AAC encoder never returns on some mono sound with its new default coder
+        (`sync.py --replace-audio` ran to its time limit on Windows, a file of 48 bytes) and with
+        `twoloop`, the default until 9.0 (fit.py --method speed 0.91x and speedramp.py 2x ran past
+        900 s). Every command passes run(), which from 9.1 on names `fast`, the coder that ended on
+        every case; older builds get the command they always got, and a command that names a coder
+        keeps it."""
         from unittest import mock
         from _common import runner
         cmd = ["ffmpeg", "-i", "a.mp4", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "o.mp4"]
-        self.assertEqual(runner.pin_aac_coder(cmd, (9, 1)), cmd[:7] + ["-aac_coder", "twoloop"] + cmd[7:])
-        self.assertEqual(runner.pin_aac_coder(cmd, (10, 0))[7:9], ["-aac_coder", "twoloop"])
+        self.assertEqual(runner.pin_aac_coder(cmd, (9, 1)), cmd[:7] + ["-aac_coder", "fast"] + cmd[7:])
+        self.assertEqual(runner.pin_aac_coder(cmd, (10, 0))[7:9], ["-aac_coder", "fast"])
         self.assertEqual(runner.pin_aac_coder(cmd, (9, 0)), cmd)
         self.assertEqual(runner.pin_aac_coder(cmd, (0, 0)), cmd, "an unreadable version takes the older spelling")
         two = ["ffmpeg", "-i", "a.mov", "-c:a:0", "aac", "-acodec", "aac", "-codec:a:1", "aac", "o.mov"]
-        self.assertEqual(runner.pin_aac_coder(two, (9, 1)).count("twoloop"), 3)
-        named = cmd[:7] + ["-aac_coder", "fast"] + cmd[7:]
+        self.assertEqual(runner.pin_aac_coder(two, (9, 1)).count("fast"), 3)
+        named = cmd[:7] + ["-aac_coder", "twoloop"] + cmd[7:]
         self.assertEqual(runner.pin_aac_coder(named, (9, 1)), named)
         for other in (["ffmpeg", "-i", "a.mp4", "-c:a", "libopus", "o.mkv"], ["ffmpeg", "-i", "a.mp4", "-c", "copy", "o.mp4"]):
             self.assertEqual(runner.pin_aac_coder(other, (9, 1)), other)
@@ -2627,7 +2848,7 @@ class CommonFacadeTests(unittest.TestCase):
             OUT.mkdir(parents=True, exist_ok=True)
             src = tiny_clip(OUT / "pin_coder_src.mp4", "color=c=red:s=160x120:r=25", audio=True)
             runner.run(["ffmpeg", "-y", "-i", str(src), "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", str(OUT / "pin_coder.mp4")], quiet=True)
-            self.assertIn("-c:a aac -aac_coder twoloop -b:a 192k", runner.STATE.commands[-1])
+            self.assertIn("-c:a aac -aac_coder fast -b:a 192k", runner.STATE.commands[-1])
 
 
 class TimelineExportTests(unittest.TestCase):
@@ -4143,7 +4364,7 @@ class Issue429DecidedTests(unittest.TestCase):
                 before = (batch.side_inputs_key(literal), batch.item_side_inputs_key(literal, src),
                           batch.item_side_inputs_key(per_item, src))
                 time.sleep(0.01)
-                (folder / asset).write_bytes(os.urandom(8))
+                (folder / asset).write_bytes(f"changed {asset}".encode())  # not b"1", and the same every run
                 after = (batch.side_inputs_key(literal), batch.item_side_inputs_key(literal, src),
                          batch.item_side_inputs_key(per_item, src))
                 self.assertNotEqual(before[0], after[0], "the literal brand's asset")

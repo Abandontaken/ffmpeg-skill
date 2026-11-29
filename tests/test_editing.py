@@ -7,6 +7,7 @@
 import array
 import os
 import platform
+import importlib
 import json
 import math
 import re
@@ -19,7 +20,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _fixtures import MediaFixtures, OUT, SCRIPTS, _is_faststart, exif_rotated_jpeg, frame_rgb, sar_clip, script, sh, tiny_clip  # noqa: E402
+from _fixtures import aac_track_samples, MediaFixtures, OUT, SCRIPTS, _is_faststart, exif_rotated_jpeg, frame_rgb, sar_clip, script, sh, tiny_clip  # noqa: E402
 from _fixtures import av_offsets_ms, flash_times, make_flash_beep, make_vfr_flash_beep, make_tones_take, stream_spans  # noqa: E402
 from _fixtures import frame_lumas, frame_numbers, numbered_clip, pcm_of, plain_clip, stretches  # noqa: E402
 from _common import probe  # noqa: E402
@@ -1231,14 +1232,7 @@ class EditingTests(MediaFixtures):
                "-af", f"atrim=end_sample={samples}", *x264, "-c:a", "pcm_s16le", path)
             return path
 
-        def track_samples(path):
-            packets = json.loads(sh("ffprobe", "-v", "error", "-ignore_editlist", "1", "-select_streams", "a:0", "-show_entries",
-                                    "packet=duration:packet_side_data=discard_padding", "-of", "json", path).stdout)["packets"]
-            # the end of the track is a short last packet (6.1), a short one that also states the
-            # samples dropped from its frame (9.0), or a full one that states them (9.1, #659): a
-            # packet holds the smaller of its duration and its 1024-sample frame less the drop
-            return sum(min(int(p["duration"]), 1024 - sum(int(s.get("discard_padding", 0)) for s in p.get("side_data_list", [])))
-                       for p in packets) - 1024
+        track_samples = aac_track_samples
 
         def frames(path):
             return int(sh("ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
@@ -1312,8 +1306,9 @@ class EditingTests(MediaFixtures):
         def first_sound(doc, name):
             cmd = shlex.split(doc["commands"][-1])
             at = cmd.index("aac")
-            self.assertEqual((cmd[at - 1], cmd[at + 1]), ("-c:a", "-b:a"))
-            cmd[at:at + 3], cmd[-1] = ["pcm_s16le"], str(OUT / name)
+            end = at + 3 if cmd[at + 1:at + 2] == ["-aac_coder"] else at + 1  # named on 9.1 and later (#659)
+            self.assertEqual((cmd[at - 1], cmd[end]), ("-c:a", "-b:a"))
+            cmd[at:end + 2], cmd[-1] = ["pcm_s16le"], str(OUT / name)
             sh(*cmd)
             raw = subprocess.run(["ffmpeg", "-v", "error", "-i", cmd[-1], "-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
@@ -2423,7 +2418,7 @@ class EditingTests(MediaFixtures):
             self.assertEqual((err["kind"], err["reason"]), ("input", "join_copy_mismatch"), err)
             self.assertIn(what, err["message"])
             self.assertFalse(bad.exists())
-        proc = script("join.py", *clips[:2], "--copy", "-o", OUT / "copy_fade.mp4", "--json", expect_fail=True)
+        proc = script("join.py", *clips[:2], "--copy", "--transition", "fade", "-o", OUT / "copy_fade.mp4", "--json", expect_fail=True)
         self.assertIn("--transition none", json.loads(proc.stdout)["error"]["message"])
         proc = script("join.py", *clips[:2], "--copy", "--transition", "none", "--channels", "1", "-o", OUT / "copy_mono.mp4",
                       "--json", expect_fail=True)
@@ -2664,6 +2659,29 @@ class EditingTests(MediaFixtures):
             self.assertClose(self._tone_onset(out, f), start, 0.1, f"the {f} Hz clip's sound starts with its picture")
         self.assertClose(probe(str(out))["video"]["duration"], 14.0, 0.05)
 
+    def test_join_default_is_end_to_end_and_a_crossfade_is_asked_for(self):
+        """#681: "join these" is the clips' summed length. join.py's default was a 0.5 s crossfade,
+        so a 2 s and a 3 s clip came out 4.5 s long, blended across the cut. The default is now
+        --transition none; --transition fade still overlaps, and a --duration with no transition
+        is refused rather than ignored (it was the length of the crossfade the default made)."""
+        d = OUT / "join_default"
+        d.mkdir(exist_ok=True)
+        a = self._av_clip(d / "a.mp4", 2, 2, 700)
+        b = self._av_clip(d / "b.mp4", 3, 3, 1900)
+        plain = json.loads(script("join.py", a, b, "--preset", "ultrafast", "--json", "-o", d / "plain.mp4").stdout)
+        self.assertEqual((plain["transition"], plain["transition_frames"]), ("none", 0))
+        self.assertEqual(plain["expected_duration"], 5.0)
+        self.assertTrue(plain["verified"], plain["verification"])
+        self.assertClose(probe(str(d / "plain.mp4"))["video"]["duration"], 5.0, 0.05)
+        self.assertClose(self._tone_onset(d / "plain.mp4", 1900), 2.0, 0.1)
+        fade = json.loads(script("join.py", a, b, "--transition", "fade", "--preset", "ultrafast", "--json", "-o", d / "fade.mp4").stdout)
+        self.assertEqual((fade["transition"], fade["transition_frames"], fade["expected_duration"]), ("fade", 15, 4.5))
+        self.assertClose(probe(str(d / "fade.mp4"))["video"]["duration"], 4.5, 0.05)
+        for extra in ([], ["--transition", "none"]):
+            proc = script("join.py", a, b, *extra, "--duration", "1", "--json", "-o", d / "refused.mp4", expect_fail=True)
+            self.assertIn("--transition fade", json.loads(proc.stdout)["error"]["hint"], extra)
+            self.assertFalse((d / "refused.mp4").exists())
+
     def test_join_transition_keeps_a_picture_shorter_than_its_sound(self):
         """Audio past the picture: the clip lasts as long as its sound (the last frame held), so
         the next clip's picture is neither lost nor started early, and `verified` measures the
@@ -2673,7 +2691,7 @@ class EditingTests(MediaFixtures):
         a = self._av_clip(d / "a.mp4", 2, 3, 700)
         b = self._av_clip(d / "b.mp4", 2, 2, 1900)
         out = d / "long.mp4"
-        doc = json.loads(script("join.py", a, b, "--duration", "0.5", "--preset", "ultrafast", "--json", "-o", out).stdout)
+        doc = json.loads(script("join.py", a, b, "--transition", "fade", "--duration", "0.5", "--preset", "ultrafast", "--json", "-o", out).stdout)
         self.assertEqual(doc["expected_duration"], 4.5)
         self.assertTrue(doc["verified"], doc["verification"])
         self.assertClose(probe(str(out))["video"]["duration"], 4.5, 0.05)
@@ -2805,7 +2823,7 @@ class EditingTests(MediaFixtures):
         both together, a value as long as the clip it takes from, and on audio alone (#675)."""
         red, blue = self._cut_pair(OUT / "join_cut_refusals")
         base = ("join.py", red, blue, "--dry-run", "--json")
-        for flags, reason in ((("--audio-lead", "0.5"), "audio_cut_transition"),
+        for flags, reason in ((("--audio-lead", "0.5", "--transition", "fade"), "audio_cut_transition"),
                               (("--audio-lag", "0.5", "--transition", "dissolve"), "audio_cut_transition"),
                               (("--audio-lead", "0.5", "--transition", "none", "--copy"), "audio_cut_copy"),
                               (("--audio-lead", "0.5", "--audio-lag", "0.5", "--transition", "none"), "audio_cut_both_flags"),
@@ -3568,7 +3586,7 @@ class EditingTests(MediaFixtures):
         self.assertNotIn("not_yet.mp4", err["message"])
         # nothing written yet at all: the extensions decide, and .wav plans an audio join
         (d / "later.txt").write_text("gen_01.wav\ngen_02.wav\n", encoding="utf-8")
-        doc = json.loads(script("join.py", "--list", d / "later.txt", "--dry-run", "--json", "-o", d / "later.wav").stdout)
+        doc = json.loads(script("join.py", "--list", d / "later.txt", "--transition", "fade", "--dry-run", "--json", "-o", d / "later.wav").stdout)
         self.assertEqual((doc["mode"], len(doc["pending"]), doc["expected_duration"]), ("audio", 2, None))
         self.assertFalse(any("libx264" in c for c in doc["commands"]), doc["commands"])
         self.assertIn("acrossfade", doc["commands"][0])
@@ -3589,14 +3607,14 @@ class EditingTests(MediaFixtures):
         # and xfade offsets built on it are named as placeholders, and the audio layout comes
         # from the clips that exist (the stub's 0 channels made a mono join stereo)
         (d / "cam_later.mp4").unlink(missing_ok=True)
-        proc = script("join.py", d / "cam_later.mp4", self.src, self.src, "--dry-run", "--json", "-o", d / "cams.mp4")
+        proc = script("join.py", d / "cam_later.mp4", self.src, self.src, "--transition", "fade", "--dry-run", "--json", "-o", d / "cams.mp4")
         doc = json.loads(proc.stdout)
         self.assertEqual((doc["status"], doc["mode"]), ("completed", "video"))
         self.assertTrue(any("first input is pending" in n and "placeholders" in n for n in doc["notes"]), doc["notes"])
         self.assertTrue(any("xfade offsets" in n for n in doc["notes"]), doc["notes"])
         self.assertIn("channel_layouts=mono", doc["commands"][0])
         self.assertNotIn("channel counts differ", proc.stderr)
-        doc = json.loads(script("join.py", self.src, self.src, d / "cam_later.mp4", "--dry-run", "--json", "-o", d / "cams.mp4").stdout)
+        doc = json.loads(script("join.py", self.src, self.src, d / "cam_later.mp4", "--transition", "fade", "--dry-run", "--json", "-o", d / "cams.mp4").stdout)
         self.assertFalse(any("placeholders" in n or "xfade offsets" in n for n in doc["notes"]),
                          "a pending LAST clip changes neither the frame nor an offset")
         # the real run is unchanged: the missing line is skipped (or refused), never pending
@@ -3614,7 +3632,7 @@ class EditingTests(MediaFixtures):
         mic_dur = probe(str(self.mic))["duration"]
         # crossfade -> flac: rate of the first clip, widest layout
         out = OUT / "j_audio.flac"
-        data = json.loads(script("join.py", self.mic, st, mp3, "-o", out, "--json").stdout)
+        data = json.loads(script("join.py", self.mic, st, mp3, "--transition", "fade", "-o", out, "--json").stdout)
         self.assertEqual(data["mode"], "audio")
         self.assertEqual((data["sample_rate"], data["channels"]), (48000, 2))
         self.assertIsNone(data["probe"]["video"])
@@ -3635,7 +3653,7 @@ class EditingTests(MediaFixtures):
         self.assertEqual(json.loads(proc.stdout)["error"]["kind"], "input")
         # dry-run plans the audio join and writes nothing
         planned = OUT / "j_dry.wav"
-        data = json.loads(script("join.py", self.mic, mp3, "-o", planned, "--dry-run", "--json").stdout)
+        data = json.loads(script("join.py", self.mic, mp3, "--transition", "fade", "-o", planned, "--dry-run", "--json").stdout)
         self.assertTrue(data["dry_run"])
         self.assertIn("acrossfade", data["commands"][0])
         self.assertFalse(planned.exists())
@@ -3726,6 +3744,42 @@ class EditingTests(MediaFixtures):
         self.assertEqual(doc["error"]["kind"], "input")
         self.assertTrue(doc["error"]["message"])
         self.assertNotIn("summary", doc)
+
+    def test_json_brief_keeps_what_a_caller_decides_from_on_ordinary_edits(self):
+        """#682: SKILL.md sends an ordinary edit to --json-brief, measured at 0.16-0.43 of
+        --json's bytes on these eight edits. That is only safe while the brief document of each
+        one keeps what the caller reports and branches on: status, output, wrote, verified,
+        unverified and the warning codes, and is still at most half the bytes."""
+        edits = (("cut", ["--start", "2", "--end", "6"], ".mp4"), ("fit", ["--aspect", "9:16"], ".mp4"),
+                 ("export", ["--preset", "youtube"], ".mp4"), ("caption", ["--text", str(self.cues)], ".mp4"),
+                 ("audio", ["--voice", "light"], ".mp4"), ("loudness", ["--target", "-14"], ".mp4"),
+                 ("silence", [], ".mp4"), ("look", ["--at", "2"], ".png"))
+        for tool, args, ext in edits:
+            with self.subTest(tool=tool):
+                docs = {}
+                for flag in ("--json", "--json-brief"):
+                    out = OUT / f"brief682_{tool}{flag.replace('-', '_')}{ext}"
+                    docs[flag] = script(f"{tool}.py", self.src, *args, "-o", out, "--overwrite", flag).stdout
+                full, brief = (json.loads(docs[f]) for f in ("--json", "--json-brief"))
+                self.assertEqual(brief["status"], "completed")
+                for key in ("output", "wrote", "verified", "unverified", "output_identity"):
+                    self.assertEqual(key in brief, key in full, f"{tool}: {key}")
+                self.assertEqual(brief["verified"], full["verified"])
+                codes = lambda d: sorted(w["code"] for w in (d.get("diagnostics") or {}).get("warnings") or [])
+                self.assertEqual(codes(brief), codes(full), f"{tool}: the warning codes survive the diet")
+                self.assertLessEqual(len(docs["--json-brief"]), len(docs["--json"]) / 2, f"{tool}: at most half")
+
+    def test_json_brief_keeps_the_verification_step_that_did_not_pass(self):
+        """#682: the brief form drops the per-step list because `verified` is its verdict; when
+        the verdict is false, the step that failed is the reason, and the caller SKILL.md now
+        sends to --json-brief would otherwise have to run the edit again to read it."""
+        emit = importlib.import_module("_common.emit")  # `_common.emit` the attribute is the function
+        bad = {"step": "decode", "ok": False, "attribution": "unresolved", "message": "decode error"}
+        doc = {"status": "completed", "output": "x.mp4", "dry_run": False, "verified": False, "commands": ["ffmpeg"],
+               "verification": [{"step": "probe", "ok": True}, bad]}
+        self.assertEqual(emit._brief(doc, {})["verification"], [bad])
+        doc.update(verified=True, verification=[{"step": "probe", "ok": True}])
+        self.assertNotIn("verification", emit._brief(doc, {}))
 
     # --------------------------------------------------- 1.17: beat-snapped cuts (cut.py --snap)
     def test_cut_snap_beats_moves_the_points_to_measured_beats(self):
@@ -4664,6 +4718,71 @@ class EditingTests(MediaFixtures):
         # the planned window and the measured margins are one rectangle
         self.assertEqual((crop["x"], 1920 - crop["x"] - crop["width"]), (cut["left"], cut["right"]), doc)
 
+    def test_fit_pad_and_blur_state_where_the_picture_lands(self):
+        """#581 part 2: --fit pad and --fit blur say where the picture sits in the frame as data, in
+        the dry run already, and it is the rectangle the run's own measurement finds: pad on the 4:2:0
+        grid of the line written (size and offset), the blur graph's overlay offset on the source's."""
+        src = OUT / "fit_placed_src.mp4"
+        sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=1000x566:rate=30",
+           "-t", "0.5", "-c:v", "libx264", "-preset", "ultrafast", src)
+        keys = ("x", "y", "width", "height", "frame_width", "frame_height")
+        for fit, aspect, want in (("pad", "9:16", (0, 202, 334, 188)), ("blur", "9:16", (0, 202, 334, 189)),
+                                  ("pad", "4:3", (0, 30, 334, 188))):
+            argv = (src, "--aspect", aspect, "--width", "333", "--fit", fit)
+            plan = json.loads(script("fit.py", *argv, "--dry-run", "--json").stdout)
+            self.assertEqual(tuple(plan["placed"][k] for k in keys[:4]), want, (fit, aspect, plan["placed"]))
+            self.assertEqual((plan["placed"]["source_width"], plan["placed"]["source_height"]), (1000, 566))
+            doc = json.loads(script("fit.py", *argv, "-o", OUT / f"fit_placed_{fit}.mp4", "--json").stdout)
+            self.assertEqual({k: doc["placed"][k] for k in keys}, {k: doc["picture"][k] for k in keys}, (fit, aspect))
+        crop = json.loads(script("fit.py", src, "--aspect", "9:16", "--fit", "crop", "--dry-run", "--json").stdout)
+        self.assertNotIn("placed", crop)  # a crop states its window as `crop`
+
+    def test_cut_audition_is_cut_from_the_written_cut_on_the_path_it_took(self):
+        """#581 part 2: a stream-copy join is made at the keyframes, so a clip of the join made any
+        other way would be heard where the cut is not. Each clip is cut from the written file: the
+        copy's starts on the keyframe at 6.0 and keeps the beep before the asked 6.1; the
+        re-encode's starts at 6.1 and has none. The result says which path the cut took."""
+        src = OUT / "cut_audition_src.mp4"
+        sh("ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+           "-f", "lavfi", "-i", "aevalsrc='0.5*sin(2*PI*880*t)*between(t\\,5.9\\,6.09)':s=48000",
+           "-f", "lavfi", "-i", "testsrc2=size=640x480:rate=30", "-t", "10", "-c:v", "libx264", "-preset", "veryfast",
+           "-g", "30", "-bf", "0", "-c:a", "aac", src)
+        adir = OUT / "cut_audition_dir"
+        heard = {}
+        for extra, path in (([], "copy"), (["--accurate"], "accurate")):
+            shutil.rmtree(adir, ignore_errors=True)
+            adir.mkdir()
+            argv = (src, "--segments", "1.2-3.1,6.1-8.2", "--audition", adir, "--audition-seconds", "1", *extra)
+            if not extra:
+                plan = json.loads(script("cut.py", *argv, "-o", OUT / "cut_audition_plan.mp4", "--dry-run", "--json").stdout)
+                self.assertEqual((plan["audition"]["count"], plan["audition"]["cuts"][0]["duration"]), (1, None), plan)
+                self.assertEqual(list(adir.iterdir()), [], "a dry run wrote audition files")
+            doc = json.loads(script("cut.py", *argv, "-o", OUT / f"cut_audition_{path}.mp4", "--json").stdout)
+            au, c = doc["audition"], doc["audition"]["cuts"][0]
+            if not extra:
+                # the sides are whole frames of the source's 30 fps grid, the dry run's and the run's alike:
+                # not of ffprobe's r_frame_rate guess for the written copy (240/1 on 6.1, a 0.984 s side on 9.0)
+                self.assertEqual([p["join_at"] for p in plan["audition"]["cuts"]], [r["join_at"] for r in au["cuts"]],
+                                 (plan["audition"], au))
+            self.assertEqual((doc["mode"], au["path"], doc["encoder"]), (path, path, "copy" if path == "copy" else "libx264"))
+            self.assertEqual(json.loads((adir / "index.json").read_text(encoding="utf-8"))["cuts"], au["cuts"])
+            self.assertEqual((c["source_in"], c["join_at"]), (6.0 if path == "copy" else 6.1, 1.0), c)
+            v = json.loads(sh("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                              "-of", "json", c["clip"]).stdout)["streams"][0]
+            self.assertEqual((v["width"], v["height"]), (480, 360))
+            self.assertTrue(c["audio"])
+            self.assertClose(c["duration"], 2.0, 0.05)
+            proc = sh("ffmpeg", "-hide_banner", "-nostats", "-i", c["clip"], "-af", "volumedetect", "-f", "null", "-")
+            heard[path] = float(re.search(r"max_volume: (-?[\d.]+|-inf) dB", proc.stderr).group(1).replace("-inf", "-200"))
+        self.assertGreater(heard["copy"], -20, heard)
+        self.assertLess(heard["accurate"], -60, heard)
+        for extra, reason in ((["--segments", "1-3", "--audition", adir], None), (["--segments", "1-3,5-6", "--audition-seconds", "1"], None),
+                              (["--segments", "1-3,5-6", "--audition", OUT / "cut_audition_missing"], "output_dir_missing")):
+            proc = sh(sys.executable, SCRIPTS / "cut.py", src, *extra, "-o", OUT / "cut_audition_refused.mp4", "--json",
+                      expect_fail=True)
+            err = json.loads(proc.stdout)["error"]
+            self.assertEqual((err["kind"], err.get("reason", reason)), ("input", reason), extra)
+
     def test_stream_span_falls_back_when_the_tail_was_not_read(self):
         """#566: a head+tail ffprobe can exit 0 with only the head packets, so a non-empty
         result is not proof that the tail was observed; fall back to the full packet scan."""
@@ -4952,13 +5071,20 @@ class OneClockTests(MediaFixtures):
     def test_loop_keeps_a_late_sound_in_sync_on_every_repeat(self):
         """-stream_loop shortened every repeat of a clip whose sound starts late by a frame and slid
         the sound (346 of 360 frames, 1 then 68 ms); the concat list repeats the file's whole length,
-        and an in-sync AAC source is not moved by the list's priming either."""
+        and an in-sync AAC source is not moved by the list's priming either. FFmpeg 9.1's AAC
+        encoder keeps the last frame whole, so the late-sound fixture is 4.012 s there, not 4.000:
+        a repeat that is not a whole number of 30 fps frames puts each repeat's pictures on the
+        frame grid up to half a frame from their sound (-12 and +9 ms on 9.1), as an MPEG-PS's
+        repeats do below (#659)."""
         for name, kw in (("alate", {"audio_late": 0.3}), ("sync", {})):
+            src = self._fx(name, **kw)
             out = OUT / f"clock_loop_{name}.mp4"
-            script("loop.py", self._fx(name, **kw), "--times", "3", "--preset", "veryfast", "-o", out, "--overwrite")
+            script("loop.py", src, "--times", "3", "--preset", "veryfast", "-o", out, "--overwrite")
             offsets = av_offsets_ms(out)
             self.assertEqual(len(offsets), 12, offsets)
-            self.assertInSync(offsets, msg=f"loop {name}")
+            length = float(json.loads(sh("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", src).stdout)["format"]["duration"])
+            whole = abs(length * 30 - round(length * 30)) < 0.05
+            self.assertInSync(offsets, tol=5 if whole else 1000 / 30 / 2, msg=f"loop {name} ({length:.3f} s)")
             self.assertEqual(stream_spans(out)["video"][2], 360)
 
     def test_loop_of_an_mpeg_ps_whose_sound_starts_late_keeps_every_frame_787(self):
@@ -6383,6 +6509,65 @@ class WordTimedCutTests(unittest.TestCase):
         self.assertEqual(self.cut("0", "--margin-tail", "-1", fail=True)[0]["error"]["kind"], "input")
         self.assertEqual(self.cut("0", "--onset-search", "0", fail=True)[0]["error"]["kind"], "input")
         self.assertFalse((self.dir / "out.mp4").exists())
+
+
+class SceneFindTests(unittest.TestCase):
+    """#692: scenes.py --find gives the times a word or phrase is said, from the words file cut.py
+    --words reads, and the word indices --word-segments takes. Shares WordTimedCutTests' clip;
+    its own transcript: "sales" twice (once full-width, with a comma), a phrase, and a longer word."""
+
+    @classmethod
+    def setUpClass(cls):
+        WordTimedCutTests.setUpClass.__func__(cls)  # the same clip, not its tests
+        cls.said = cls.dir / "said.json"
+        cls.said.write_text(json.dumps({"segments": [{"words": [
+            {"word": " Our", "start": 0.6, "end": 0.9, "probability": 0.9}, {"word": " Sales,", "start": 1.0, "end": 1.5, "probability": 0.8},
+            {"word": " grew.", "start": 1.6, "end": 2.0, "probability": 0.95}, {"word": " ＳＡＬＥＳ", "start": 2.2, "end": 2.7, "probability": 0.7},
+            {"word": " thank", "start": 4.0, "end": 4.2, "probability": 0.6}, {"word": " you!", "start": 4.2, "end": 4.6, "probability": 0.99},
+            {"word": " salesman", "start": 5.0, "end": 5.5}]}]}, ensure_ascii=False), encoding="utf-8")
+
+    def find(self, text, *args, words=None, fail=False):
+        proc = script("scenes.py", self.src, "--find", text, "--words", words or self.said, *args, "--json", expect_fail=fail)
+        return json.loads(proc.stdout)
+
+    def test_a_word_said_twice_a_phrase_once_and_the_words_own_times(self):
+        doc = self.find("sales")
+        self.assertEqual(doc["status"], "completed")
+        self.assertNotIn("scenes", doc)  # nothing but the transcript is read
+        # case, the comma and the full-width letters are set aside; "salesman" is another word
+        self.assertEqual([(m["text"], m["start"], m["end"], m["confidence"], m["words"]) for m in doc["find"]["matches"]],
+                         [("Sales,", 1.0, 1.5, 0.8, [1, 1]), ("ＳＡＬＥＳ", 2.2, 2.7, 0.7, [3, 3])])
+        self.assertEqual(doc["find"]["count"], 2)
+        phrase = self.find("Thank you")["find"]["matches"]
+        self.assertEqual([(m["text"], m["start"], m["end"], m["confidence"], m["words"]) for m in phrase],
+                         [("thank you!", 4.0, 4.6, 0.6, [4, 5])])
+        self.assertIsNone(self.find("salesman")["find"]["matches"][0]["confidence"])  # the file gives it none
+        second = self.find("sales", "--nth", "2")["find"]
+        self.assertEqual((second["count"], [m["words"] for m in second["matches"]]), (2, [[3, 3]]))
+
+    def test_not_said_is_an_answer_and_no_timings_is_refused(self):
+        for text, args in (("pizza", ()), ("sales", ("--nth", "3")), ("sale", ())):
+            with self.subTest(text=text, args=args):
+                doc = self.find(text, *args)
+                self.assertEqual((doc["status"], doc["find"]["matches"]), ("completed", []))
+                self.assertTrue(any(n.startswith("--find") for n in doc["notes"]), doc.get("notes"))
+        untimed = self.dir / "untimed.json"
+        untimed.write_text(json.dumps({"segments": [{"text": "sales were up"}]}))
+        for args, words in ((("--highlights", "2"), None), (("--nth", "0"), None), ((), untimed)):
+            with self.subTest(args=args, words=words):
+                self.assertEqual(self.find("sales", *args, words=words, fail=True)["error"]["kind"], "input")
+        proc = script("scenes.py", self.src, "--find", "sales", "--json", expect_fail=True)
+        self.assertEqual(json.loads(proc.stdout)["error"]["kind"], "input")
+
+    def test_the_indices_cut_the_span_it_found(self):
+        for match in self.find("sales")["find"]["matches"] + self.find("thank you")["find"]["matches"]:
+            with self.subTest(match=match["text"]):
+                out = self.dir / "found.mp4"
+                proc = script("cut.py", self.src, "--words", self.said, "--word-segments", "{}-{}".format(*match["words"]),
+                              "--accurate", "-o", out, "--json", "--dry-run")
+                cut = json.loads(proc.stdout)["word_segments"][0]
+                self.assertEqual(cut["transcript"], [match["start"], match["end"]])
+                self.assertEqual(cut["text"], match["text"])
 
 
 if __name__ == "__main__":

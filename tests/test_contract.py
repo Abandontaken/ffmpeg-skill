@@ -28,6 +28,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
+# #690: one request end to end per page; every command on them is run under --dry-run below
+USE_CASE_PAGES = sorted(p for p in (ROOT / "docs" / "use-cases").glob("*.md") if p.name != "README.md")
 CORPUS = ROOT / "tests" / "corpus"
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(ROOT / "mcp"))
@@ -35,7 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _contract  # noqa: E402
 from _common.runner import HW_ENV, HW_FORCED_ENV  # noqa: E402
 ENCODE_ENV = "FFMPEG_SKILL_ENCODE"  # EncodePolicyTests pins it to the runner's name
-from _fixtures import OUT, SHARED_OUT  # noqa: E402
+from _fixtures import OUT  # noqa: E402
 
 # The host's own GPU default must not reach the suite (every tool subprocess inherits os.environ):
 # a machine with FFMPEG_SKILL_HW=1 would put every encode on VideoToolbox. Tests that exercise it
@@ -227,6 +229,8 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(real_count, 41)
         checks = [
             (ROOT / "README.md", re.compile(r"\b(\d+)\s+(?:public )?(?:tools|names)\b|\ball (?P<n>\d+) by\b")),
+            # #690: the Japanese README states it as "N 個のツール"
+            (ROOT / "README.ja.md", re.compile(r"(\d+)\s*個のツール")),
             (ROOT / "docs" / "contract.md", re.compile(r"\b(\d+)\s+tools\b")),
             (ROOT / "package.json", re.compile(r"(\d+)\s+FFmpeg tools\b")),
             # SKILL.md is the one file the agent actually reads, and it phrases the count as
@@ -711,7 +715,7 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn("already_released", block[block.index("        run:"):])
         self.assertIn("steps.registry_state.outcome == 'failure' || steps.cosign.outcome == 'failure' || steps.mcp_registry.outcome == 'failure'", block)
         scorecard = (ROOT / ".github" / "workflows" / "scorecard.yml").read_text(encoding="utf-8")
-        self.assertIn("ossf/scorecard-action@fa7117db83c52d787ae5a89f350999701505d78e", scorecard)
+        self.assertIn("ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5", scorecard)
         self.assertIn("publish_results: true", scorecard)
         self.assertIn("branch_protection_rule:", scorecard)
         self.assertIn("security-events: write", scorecard)
@@ -999,6 +1003,13 @@ class ContractTests(unittest.TestCase):
             self.assertEqual(build_pages._rewrite_prose('[c](docs/contract.md "API") `](no.png)`', "README.md", set()),
                              '[c](docs/contract.html "API") `](no.png)`')
             self.assertTrue((out / "_layouts" / "default.html").is_file())
+            # #690: the use-case pages and the Japanese README are published pages too; a page's
+            # clip in site/media is linked where site/ is served (the site root), not copied twice
+            for page in ("readme.ja.md", "docs/use-cases/index.md", *(f"docs/use-cases/{p.name}" for p in USE_CASE_PAGES)):
+                self.assertTrue((out / page).is_file(), page)
+            self.assertIn("lang: ja\n", (out / "readme.ja.md").read_text(encoding="utf-8"))
+            self.assertIn('src="../../media/showcase_short_en.jpg"', (out / "docs/use-cases/vertical-short.md").read_text(encoding="utf-8"))
+            self.assertFalse((out / "site").exists())
             for page in out.rglob("*.md"):
                 text = page.read_text(encoding="utf-8")
                 self.assertTrue(text.startswith("---\nlayout: default\n"), page)
@@ -1006,6 +1017,112 @@ class ContractTests(unittest.TestCase):
                     url = (src[0] or src[1]).split()[0]
                     if not re.match(r"^[a-z]+:", url):
                         self.assertTrue((page.parent / url).is_file(), f"{page.relative_to(out)}: {url}")
+
+    def test_use_case_pages_commands_are_accepted_by_the_tools(self):
+        """#690. Each use-case page under docs/use-cases/ shows the commands one request runs, on the
+        clips in demos/footage/. A page whose command no longer parses is a failing test, as a
+        README example is: every `python3 scripts/` line in a page's bash blocks runs here, in
+        order, under --dry-run, from a scratch directory (demos/... resolves to the checkout).
+        A dry run writes nothing, so a later line that reads an earlier line's output sees no file;
+        most tools plan against a missing input, and the few that must open it (look, crop,
+        multicam, render) are run once more with a stand-in of the same kind: the talk clip for a
+        video, its sound for an .m4a, a slide for a .png. Every page is linked from the top of
+        README and published by build_pages.py."""
+        sys.path.insert(0, str(ROOT / ".github" / "scripts"))
+        try:
+            import build_pages
+        finally:
+            sys.path.pop(0)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        top = readme[:readme.index("\n### Review page\n")]
+        self.assertGreaterEqual(len(USE_CASE_PAGES), 5)
+        names = {t["name"] for t in self.contract["tools"]}
+        footage = ROOT / "demos" / "footage"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            sound = work / "_standin.m4a"
+            sh(sys.executable, SCRIPTS / "audio.py", footage / "veo_talk_en.mp4", "-o", sound)
+            standins = {".mp4": footage / "veo_talk_en.mp4", ".mov": footage / "veo_talk_en.mp4",
+                        ".m4a": sound, ".png": footage / "slide_en_1.png"}
+            for page in USE_CASE_PAGES:
+                rel = page.relative_to(ROOT).as_posix()
+                self.assertIn(f'href="{rel}"', top, f"{rel} is not linked from the top of README")
+                self.assertIn(rel, build_pages.PAGES, f"{rel} is not published by build_pages.py")
+                text = page.read_text(encoding="utf-8")
+                lines = [line for block in re.findall(r"^```bash\n(.*?)^```", text, re.M | re.S)
+                         for line in block.splitlines() if line.startswith("python3 scripts/")]
+                self.assertTrue(lines, f"{rel} shows no command")
+                written = set()
+                for line in lines:
+                    argv = shlex.split(line)[1:]
+                    tool_name = Path(argv[0]).stem
+                    self.assertIn(tool_name, names, f"{rel}: {line}")
+                    argv = [str(SCRIPTS / f"{tool_name}.py")] + [
+                        str(ROOT / a) if a.startswith("demos/") else a for a in argv[1:]]
+                    run = lambda: subprocess.run([sys.executable, *argv, "--dry-run"], cwd=work,  # noqa: E731
+                                                 capture_output=True, text=True, timeout=600)
+                    proc = run()
+                    missing = [a for a in argv[1:] if a in written and not (work / a).exists()]
+                    if proc.returncode != 0 and missing:
+                        for a in missing:
+                            (work / a).parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy(standins[Path(a).suffix], work / a)
+                        proc = run()
+                    self.assertEqual(proc.returncode, 0, f"{rel}: {line}\n{proc.stderr[-1500:]}")
+                    for flag, value in zip(argv, argv[1:]):
+                        if flag in ("-o", "--output"):
+                            written.add(value)
+            # a dry run writes no media: only the stand-ins this test made are there
+            made = {p.name for p in work.rglob("*") if p.suffix in (".mp4", ".m4a") and p.name != sound.name}
+            self.assertTrue(made <= {"late.mp4", "cam_b.mp4", "multicam.mp4", "audiogram.mp4",
+                                     "episode_podcast.m4a", "tight.mp4", "social_short.mp4",
+                                     "steady.mp4", "clean.mp4", "talk_reels.mp4", "master.mp4"}, made)
+
+    def test_readme_ja_keeps_the_english_headings_and_commands(self):
+        """#690. README.ja.md translates README.md's prose and is kept in step by what can be
+        compared without reading Japanese: every heading of README.md, in order and at its level,
+        has its translation behind an anchor with the English heading's GitHub id (so #install
+        and the other links work in both files); every bash and JSON block is README's, with the
+        comments translated and the commands not; every inline code span is one README uses; the
+        tool count is the contract's; and each file links to the other.
+        Exempt, with the reason: the "Development" section (maintainers only; README.ja.md links to
+        the English one), and the rows of the agent-eval history in "Tested on real footage"
+        (prose with per-iteration numbers; the translation points to the English table). Neither
+        holds a heading other than Development or a command block the test would compare."""
+        en = (ROOT / "README.md").read_text(encoding="utf-8")
+        ja = (ROOT / "README.ja.md").read_text(encoding="utf-8")
+        exempt = {"Development"}
+        fence = re.compile(r"^```(\w*)\n(.*?)^```", re.M | re.S)
+
+        def prose(text):
+            return fence.sub("", text)
+
+        def slug(heading):
+            return re.sub(r"[^\w\- ]", "", heading.lower()).replace(" ", "-")
+
+        def commands(text):
+            out = set()
+            for lang, body in fence.findall(text):
+                if lang in ("bash", "json", ""):
+                    lines = [re.sub(r"(^|\s)#(\s.*)?$", "", line).rstrip() for line in body.splitlines()]
+                    out.add("\n".join(line for line in lines if line))
+            return out
+
+        def spans(text):
+            return set(re.findall(r"(``[^\n]*?``|`[^`\n]*`)", prose(text)))
+
+        en_heads = [(len(h), slug(t)) for h, t in re.findall(r"^(#{2,4}) (.+)$", prose(en), re.M) if t not in exempt]
+        ja_heads = [(len(h), a) for a, h in re.findall(r'^<a id="([^"]+)"></a>\n\n(#{2,4}) ', ja, re.M)]
+        self.assertEqual(ja_heads, en_heads, "README.ja.md's anchors and heading levels must follow README.md's headings")
+        self.assertEqual(len(re.findall(r"^#{2,4} ", prose(ja), re.M)), len(ja_heads), "a README.ja.md heading without its anchor")
+        dev = en.split("\n## Development\n", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(commands(ja), commands(en) - commands(dev), "README.ja.md's command blocks differ from README.md's")
+        self.assertEqual(spans(ja) - spans(en), set(), "inline code in README.ja.md that README.md does not have")
+        counts = {int(n) for n in re.findall(r"(\d+)\s*個のツール", ja)}
+        # an alias (#683: crop, folded into fit) is described but not counted, as in README.md
+        self.assertEqual(counts, {len([t for t in self.contract["tools"] if "alias_of" not in t])})
+        self.assertIn('href="README.ja.md"', en[:en.index("\n### Review page\n")])
+        self.assertIn('href="README.md"', ja[:ja.index('<a id="review-page">')])
 
     def test_claude_plugin_marketplace_lists_the_plugin(self):
         """Without .claude-plugin/marketplace.json, `claude plugin install` and `claude plugin
@@ -1119,10 +1236,11 @@ class ContractTests(unittest.TestCase):
     def test_examples_are_parsed_from_skill_md_and_cover_every_tool(self):
         """1.20.0: contract --json's per-tool `examples` field is SKILL.md's own request table
         (the "User says" / "Do" rows), machine-readable -- not a hand-maintained second copy.
-        Every tool but an alias (#683: crop, out of the table) is named in that table somewhere, so
-        it has at least one example; a row's markdown backticks are stripped from `command`, and a row with
-        several quoted phrasings ("cut from 1:20 to 2:05", "trim the first 10 s") becomes a
-        `prompts` list rather than one string."""
+        #687: SKILL.md keeps only the rows whose command is not the obvious one; a tool its table
+        does not name takes its rows from references/requests.md, which has a row for every tool
+        but an alias (#683: crop), so every tool still has at least one example. A row's markdown
+        backticks are stripped from `command`, and a row with several quoted phrasings ("cut from
+        1:20 to 2:05", "trim the first 10 s") becomes a `prompts` list rather than one string."""
         by_name = {t["name"]: t for t in self.contract["tools"]}
         missing = [name for name, t in by_name.items() if not t.get("examples") and "alias_of" not in t]
         self.assertEqual(missing, [], "every tool should have at least one SKILL.md example")
@@ -1141,6 +1259,11 @@ class ContractTests(unittest.TestCase):
         broll = by_name["broll"]["examples"][0]
         self.assertIn("b|mix", broll["command"])
         self.assertIn("B-roll over this bit", broll["prompts"])
+        # #687: a tool SKILL.md's table names keeps only those rows; one it does not takes requests.md's
+        skill_table = (ROOT / "SKILL.md").read_text(encoding="utf-8").split("## Request \u2192 script", 1)[1]
+        self.assertNotIn("reverse.py", skill_table)
+        self.assertEqual(by_name["reverse"]["examples"], [{"prompts": ["reverse this clip"], "command": "reverse.py input.mp4"}])
+        self.assertTrue(all(e["command"] in skill_table.replace("`", "").replace("\\|", "|") for e in by_name["cut"]["examples"]))
 
     def test_provides_covers_every_tool_with_the_dotted_capability_id(self):
         provides = self.contract["provides"]
@@ -1682,6 +1805,7 @@ sys.exit(fit.main())
         # references/flags.md (#466) left out metadata, cut, render and batch.
         docs = {"SKILL.md": ROOT / "SKILL.md", "references/scripts.md": ROOT / "references" / "scripts.md",
                 "docs/contract.md": ROOT / "docs" / "contract.md", "README.md": ROOT / "README.md",
+                "README.ja.md": ROOT / "README.ja.md",
                 "references/flags.md": ROOT / "references" / "flags.md"}
         for label, path in docs.items():
             text = path.read_text(encoding="utf-8")
@@ -1783,9 +1907,11 @@ sys.exit(fit.main())
         silently fall back to -map 0:v:0 -map 0:a:0 only, dropping every other audio track,
         subtitles, chapters and attached pictures with no signal in --json that this happened.
         Force that fallback (mov_text subtitles copied into MKV, which -c copy can't carry) and
-        confirm the fallback now tries to keep the extra audio track + subtitle stream too, and
-        that --json honestly reports whether a re-encode/drop occurred instead of a bare
-        "completed" that looks identical to the lossless path."""
+        confirm --json honestly reports whether a re-encode/drop occurred instead of a bare
+        "completed" that looks identical to the lossless path. Decided on 4.19 (#696, #539):
+        dropped_non_av_streams speaks for subtitle and data streams only, as its contract entry
+        says; the second audio track the re-encode leaves out is the audio_tracks_dropped warning
+        and its notes line, so a subtitle that survives the re-encode is not reported dropped."""
         multi = self.work / "retag_multitrack.mp4"
         ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10", "-f", "lavfi", "-i", f"aevalsrc='{TONE}':s=48000",
                "-f", "lavfi", "-i", "aevalsrc=0.4*sin(2*PI*220*t):s=48000", "-t", "1.5",
@@ -1801,8 +1927,10 @@ sys.exit(fit.main())
         # whichever fallback tier actually succeeded, the JSON must say plainly whether streams
         # beyond video+selected-audio were dropped -- never silently
         self.assertIn("dropped_non_av_streams", doc)
-        self.assertEqual(len(r["audio_streams"]) < 2 or r["subtitle_streams"] == 0, doc["dropped_non_av_streams"],
-                          "dropped_non_av_streams must accurately reflect what actually made it into the output")
+        self.assertEqual(r["subtitle_streams"] == 0, doc["dropped_non_av_streams"],
+                          "dropped_non_av_streams must accurately reflect the subtitles that made it into the output")
+        audio_warned = any(w["code"] == "audio_tracks_dropped" for w in (doc.get("diagnostics") or {}).get("warnings", []))
+        self.assertEqual(len(r["audio_streams"]) < 2, audio_warned, "a second audio track left out is said by its own warning")
         # and the re-encode carries the tags it was asked for (setparams on the frames: 7.1+'s
         # negotiation ignored the old output options), checked by the tool itself
         v = r["video"]
@@ -2469,9 +2597,9 @@ sys.exit(fit.main())
         # 2026-11-22 (#420, the owner's request): +500 each for audio.py's three --track options (about 505 bytes
         # in the listing; the full profile had 50 bytes of room, the default 250)
         profiles = (
-            ({}, 12, 76_000),  # +150 for check.py --expect-audio-changed (#442), +650 for cut.py --words and its five options (#449), +200 for check.py --expect-removed (#442, 162 bytes), +500 for fit.py --zoom and its three options (#647, 74913 measured), +300 for silence.py --audition and --audition-seconds (#581, 75214 measured), +300 for render.py --compare-project (#442 phase 4), +200 for fit.py --rect (#683, 75745 measured), +200 for check.py --change-grid (#442, 75926 measured)
-            ({"FFMPEG_SKILL_MCP_FULL": "1"}, 41, 194_500),  # +500 more for color.py --source-alpha-mode (#453), +200 for check.py --expect-removed (#442), +400 for fit.py --zoom (#647, 196549 measured), +300 for silence.py --audition (#581, 196850 measured), +300 for render.py --compare-project (#442 phase 4); 41 tools, crop an alias not listed (#683, 194151 measured), +100 for main at 4.20.2 (194215 measured), +100 for check.py --change-grid (#442, 194412 measured)
-            ({"FFMPEG_SKILL_MCP_TOOLS": "probe,cut,fit,export,check"}, 5, 26_700),  # +600 for the same and check.py --expect-audio-changed (#442, #449), +200 for --expect-removed (#442), +500 for fit.py --zoom (#647, 26194 measured), +200 for fit.py --rect (#683, 26404 measured), +100 for check.py --change-grid (#442, 26616 measured)
+            ({}, 12, 76_800),  # +200 for render.py --staged (#357, 76750 measured), +500 for render.py --preview, cut.py --audition and --audition-seconds (#581 part 2, 76569 measured), +150 for check.py --expect-audio-changed (#442), +650 for cut.py --words and its five options (#449), +200 for check.py --expect-removed (#442, 162 bytes), +500 for fit.py --zoom and its three options (#647, 74913 measured), +300 for silence.py --audition and --audition-seconds (#581, 75214 measured), +300 for render.py --compare-project (#442 phase 4), +200 for fit.py --rect (#683, 75745 measured), +200 for check.py --change-grid (#442, 75926 measured), +100 for caption.py's cue ended with the picture (#776, 76016 measured)
+            ({"FFMPEG_SKILL_MCP_FULL": "1"}, 41, 195_200),  # +300 for scenes.py --find, --words and --nth (#692, 195092 measured), +100 for join.py --transition none by default (#681, 194826 measured), +100 for render.py --staged (#357, 194781 measured), +200 for render.py --preview and cut.py --audition (#581 part 2, 194600 measured), +500 more for color.py --source-alpha-mode (#453), +200 for check.py --expect-removed (#442), +400 for fit.py --zoom (#647, 196549 measured), +300 for silence.py --audition (#581, 196850 measured), +300 for render.py --compare-project (#442 phase 4); 41 tools, crop an alias not listed (#683, 194151 measured), +100 for main at 4.20.2 (194215 measured), +100 for check.py --change-grid (#442, 194412 measured)
+            ({"FFMPEG_SKILL_MCP_TOOLS": "probe,cut,fit,export,check"}, 5, 27_000),  # +300 for cut.py --audition and --audition-seconds (#581 part 2, 26943 measured), +600 for the same and check.py --expect-audio-changed (#442, #449), +200 for --expect-removed (#442), +500 for fit.py --zoom (#647, 26194 measured), +200 for fit.py --rect (#683, 26404 measured), +100 for check.py --change-grid (#442, 26616 measured)
         )
         for env, count, limit in profiles:
             with self.subTest(env=env), unittest.mock.patch.dict(os.environ, env):
@@ -2560,7 +2688,10 @@ sys.exit(fit.main())
         self.assertEqual(removed, [], f"tools removed/renamed since the 1.x snapshot: {removed}")
         for name, was in frozen_by_name.items():
             now = live_by_name[name]
-            gone = sorted(set(was["properties"]) - set(now["properties"]))
+            # 4.x's beta rule removes a beta tool's argument in a minor, and the contract lists it in `removed`
+            allowed = {e["what"].split(" --", 1)[1].replace("-", "_") for e in _contract.REMOVED
+                       if e["where"] == "cli" and e["what"].startswith(f"{name}.py --")}
+            gone = sorted(set(was["properties"]) - set(now["properties"]) - allowed)
             self.assertEqual(gone, [], f"{name}: arguments removed/renamed since the 1.x snapshot: {gone}")
             newly_required = sorted(set(now["required"]) - set(was["required"]))
             self.assertEqual(newly_required, [], f"{name}: arguments made required since the 1.x snapshot: {newly_required}")
@@ -2617,7 +2748,9 @@ sys.exit(fit.main())
         removed = self.contract["removed"]
         self.assertTrue(removed)
         for entry in removed:
-            self.assertIn(entry["removed_in"], ("2.0.0", "3.0.0"))
+            # a major's removals, or a beta tool's argument removed in a minor (4.x's beta rule)
+            if not (entry["where"] == "cli" and entry["what"].split(".py ")[0] in beta):
+                self.assertIn(entry["removed_in"], ("2.0.0", "3.0.0"))
             self.assertLessEqual(int(entry["removed_in"].split(".")[0]), pkg_major)
         for surface in ("cli", "json", "mcp", "behaviour"):
             self.assertIn(surface, [e["where"] for e in removed])
@@ -3402,6 +3535,31 @@ sys.exit(fit.main())
                       "siblings_refused", "leftovers", "state", "escaping", "generator", "automation",
                       "ffmpeg_version", "color", "text_presentation", "new")
 
+    def test_no_fixture_draws_from_an_unseeded_random_source_696(self):
+        """#558 item 12, #696: a fixture made from noise that changes every run makes a test pass
+        or fail by chance. FFmpeg's random sources (anoisesrc, life, cellauto, sierpinski,
+        gradients) pick a fresh seed unless given `seed=`, and gradients a random colour for each
+        of c0 and c1 not given, seed or no seed (FFmpeg 6.1); Python's module-level random functions,
+        a Random made without a seed and os.urandom draw a fresh one too. `noise` and expression
+        random() are fixed generators and are not flagged. Every file under tests/ and demos/."""
+        source = re.compile(r"""(?:["',;\]]|f["'])(anoisesrc|life|cellauto|sierpinski|gradients)(=[^"',;\[\s]+|(?=["']))""")
+        python = re.compile(r"\brandom\.(?!Random\(\w)\w+\(|\bos\.urandom\(")
+        found = []
+        for path in sorted([*(ROOT / "tests").rglob("*.py"), *(ROOT / "demos").rglob("*.py")]):
+            if "out" in path.relative_to(ROOT).parts:  # what the tests write, not what they are
+                continue
+            for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                code = line.split("#")[0] if not line.lstrip().startswith(("'", '"', "f'", 'f"')) else line
+                for m in source.finditer(code):
+                    opts = m.group(2) or ""
+                    given = dict(o.split("=", 1) for o in opts.lstrip("=").split(":") if "=" in o)
+                    colours = [given.get(f"c{i}", "random") for i in range(int(given.get("n", given.get("nb_colors", 2))))]
+                    if "seed=" not in opts or m.group(1).startswith("grad") and "random" in colours:
+                        found.append(f"{path.name}:{n}: {m.group(0).lstrip(chr(34) + chr(39) + 'f,;]')}")
+                if python.search(code):
+                    found.append(f"{path.name}:{n}: {line.strip()[:80]}")
+        self.assertEqual(found, [], "give each random source a fixed seed")
+
     def test_a_fonts_folder_that_cannot_be_listed_is_unknown_coverage_review_of_636(self):
         """A fonts folder that exists but cannot be listed is coverage unknown (None), as an
         fc-scan that fails is, never an exception that stops the caption; an empty folder that
@@ -4117,7 +4275,7 @@ sys.exit(fit.main())
         BT.601 source each input read from that file is converted once (cut's segment join opens it
         once per segment), a mixed join/multicam/broll/overlay --video converts only the BT.601
         input, and copies, the prores master and an untagged source plan no conversion at all."""
-        s601 = SHARED_OUT / "c_source601.mp4"
+        s601 = self.out("c_source601.mp4")
         if not s601.exists():
             ffmpeg("-i", self.src, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-x264-params",
                    "colorprim=smpte170m:transfer=smpte170m:colormatrix=smpte170m", "-c:a", "copy", s601)
@@ -4166,11 +4324,11 @@ sys.exit(fit.main())
         video (overlay --image) is converted at the end of its own chain, and an untagged main labelled
         BT.709 for it; grid.py converts each cell by its own tags and labels an untagged cell only
         beside a converted or already BT.709 cell. Two untagged cells need no label."""
-        s601 = SHARED_OUT / "c_source601.mp4"
+        s601 = self.out("c_source601.mp4")
         if not s601.exists():
             ffmpeg("-i", self.src, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-x264-params",
                    "colorprim=smpte170m:transfer=smpte170m:colormatrix=smpte170m", "-c:a", "copy", s601)
-        s709 = SHARED_OUT / "c_source709.mp4"
+        s709 = self.out("c_source709.mp4")
         if not s709.exists():
             ffmpeg("-i", self.src, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-x264-params",
                    "colorprim=bt709:transfer=bt709:colormatrix=bt709", "-c:a", "copy", s709)
@@ -4194,7 +4352,9 @@ sys.exit(fit.main())
             ("overlay", [self.src, "--image", jpg], {still: 1, label: 1, bt601: 0}),
             ("overlay", [s709, "--image", self.logo], {still: 1, label: 0}),
             ("overlay", [s601, "--image", self.logo], {still: 1, label: 0, "colorspace=ispace=smpte170m:": 1}),
-            ("overlay", [self.src, "--image", self.logo, "--codec", "prores"], {still: 0, label: 0}),
+            # #696: on the ProRes line the still is made YUV in the main's matrix (here BT.709), so
+            # overlay's format=auto does not take the whole main picture through RGB
+            ("overlay", [self.src, "--image", self.logo, "--codec", "prores"], {still: 1, label: 0}),
             ("waveform", [self.src, "--image", png], {"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p": 1}),
             ("grid", [self.src, s601, "--cols", "2", "--rows", "1"], {"colorspace=ispace=smpte170m:": 1, label: 1}),
             ("grid", [s601, self.src, png, s709, "--cols", "2", "--rows", "2"], {"colorspace=ispace=smpte170m:": 1, label: 1, rgb: 1}),
@@ -4346,7 +4506,7 @@ sys.exit(fit.main())
         self.assertEqual(_common.layer_base_chain(meta(pix_fmt="yuv420p", color_range="pc")), "setparams=colorspace=bt709," + lim)
         self.assertEqual(_common.layer_base_chain(meta(pix_fmt="yuv420p", color_space="bt709")), "")
 
-        pc = SHARED_OUT / "c_source_pc.mkv"
+        pc = self.out("c_source_pc.mkv")
         if not pc.exists():
             ffmpeg("-i", self.src, "-t", "2", "-vf", "scale=out_range=pc,format=yuv420p", "-c:v", "ffv1", "-color_range", "pc",
                    "-c:a", "pcm_s16le", pc)
@@ -4770,7 +4930,10 @@ sys.exit(fit.main())
         self.assertEqual(doc["status"], "completed")
         r = doc["result"]
         self.assertLessEqual(float(r["input_tp"]), -0.9, r)
-        self.assertGreater(r["encodes"], 1, "the first AAC encode was expected to overshoot")
+        # the retry path runs where the first AAC encode overshoots; FFmpeg 9.1's `fast` coder
+        # (the one runner.pin_aac_coder names there, #659) meets the ceiling on its first encode
+        if sys.modules["_common.runner"].ffmpeg_version() < (9, 1):
+            self.assertGreater(r["encodes"], 1, "the first AAC encode was expected to overshoot")
         doc = json.loads(tool("loudness", sq, "-I", "-14", "--tp", "-1", "--json", "-o", self.out("square_norm.wav")).stdout)
         self.assertEqual(doc["result"]["encodes"], 1)
         self.assertLessEqual(float(doc["result"]["input_tp"]), -0.9)
@@ -6050,7 +6213,7 @@ sys.exit(fit.main())
             kinds = sh("ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", doc["output"]).stdout.split()
             self.assertEqual(kinds.count("subtitle"), 2, f"{name}: expected both source subtitle tracks, got {kinds}")
         drop = [
-            ("join", [self.subbed, self.subbed, "--duration", "0.3", "-o", self.out("policy_join.mp4"), "--json"]),
+            ("join", [self.subbed, self.subbed, "--transition", "fade", "--duration", "0.3", "-o", self.out("policy_join.mp4"), "--json"]),
             ("broll", [self.subbed, "--insert", self.src, "--at", "1", "--duration", "1", "-o", self.out("policy_broll.mp4"), "--json"]),
             ("speedramp", [self.subbed, "--segment", "0-3:2", "--segment", "3-6:1", "-o", self.out("policy_ramp.mp4"), "--json"]),
         ]
@@ -6552,8 +6715,6 @@ def garbage_payload(p):
                 doc = json.loads(tool(name, *args, "-o", out, "--overwrite", "--json").stdout)
                 self.assertEqual(doc["status"], "completed", doc)
                 lens = {k: float(v) for k, v in probe_streams(out).items()}
-                if name == "join":  # the default crossfade overlaps the clips by its own length
-                    want -= doc["transition_shortening"]
                 self.assertAlmostEqual(lens["audio"], want, delta=0.25, msg=f"{name}: audio is {lens['audio']}s, wanted {want}s")
                 self.assertAlmostEqual(lens["audio"], lens["video"], delta=0.25)
                 if name in ("cut", "join", "export"):
@@ -6707,13 +6868,13 @@ def garbage_payload(p):
         """join.py's expected length is derived from the transition it applied, so a check against
         it alone hid that a fade took time out of the material (15 s of clips as 14 s). The clips'
         own total is reported beside it, with a note when the transitions shortened the join."""
-        doc = json.loads(tool("join", self.src, self.src, "-o", self.out("len_join.mp4"), "--overwrite", "--json").stdout)
+        doc = json.loads(tool("join", self.src, self.src, "--transition", "fade", "-o", self.out("len_join.mp4"), "--overwrite", "--json").stdout)
         step = next(s for s in doc["verification"] if s["step"] == "duration")
         self.assertAlmostEqual(doc["inputs_duration"], step["inputs_total"], places=2)
         self.assertAlmostEqual(doc["transition_shortening"], doc["inputs_duration"] - doc["expected_duration"], places=3)
         self.assertGreater(doc["transition_shortening"], 0)
         self.assertTrue(any("transitions overlap the clips" in n for n in doc.get("notes") or []))
-        cut = json.loads(tool("join", self.src, self.src, "--transition", "none", "-o", self.out("len_join_cut.mp4"),
+        cut = json.loads(tool("join", self.src, self.src, "-o", self.out("len_join_cut.mp4"),
                               "--overwrite", "--json").stdout)
         self.assertEqual(cut["transition_shortening"], 0.0)
         self.assertFalse(any("transitions overlap" in n for n in cut.get("notes") or []))
@@ -8198,9 +8359,9 @@ class BatchSourcePathTests(unittest.TestCase):
         leaves = {k for _, k in PROJECT_PATH_KEYS}
         src = (SCRIPTS / "render.py").read_text(encoding="utf-8")
         # project_input_files()'s add(value) and the audiogram stage read keys named around them;
-        # `brand` is the brand key, `ov[k]` an overlay's font_file
+        # `brand` is the brand key, `ov[k]` an overlay's font_file, `cap[key]` caption_argv's text, srt or ass
         indirect = {"au[k]": {"music", "replace", "effects"}, "ch": {"chapters"}, "p: Any": set(),
-                    "value": set(), "brand": {"brand"}, "ov[k]": {"font_file"}}
+                    "value": set(), "brand": {"brand"}, "ov[k]": {"font_file"}, "cap[key]": {"text", "srt", "ass"}}
         for arg in re.findall(r"\brel\(((?:[^()]|\([^()]*\))+)\)", src):
             named = re.findall(r"[\"'](\w+)[\"']", arg)
             keys = {named[-1]} if named else indirect.get(arg.strip())
@@ -9538,12 +9699,13 @@ class DoctorDetectionTests(unittest.TestCase):
         self.assertIsNone(support["color_font"])
         self.assertIn("fontconfig", support["detail"])
 
-    def test_skill_md_stays_under_the_30kb_budget(self):
+    def test_skill_md_stays_under_its_byte_budget(self):
         """SKILL.md is loaded into every session: the 30 000-byte budget was a convention in
-        CONTRIBUTING.md, which is how it got to 51 free bytes. Now it is a test."""
+        CONTRIBUTING.md, which is how it got to 51 free bytes. Now it is a test. #687 lowered it to
+        16 000 bytes once the request table kept only the rows a model needs (14.8 KB)."""
         size = (ROOT / "SKILL.md").stat().st_size
-        self.assertLess(size, 30_000,
-                        f"SKILL.md is {size} bytes, {size - 30_000} over the 30,000-byte budget -- "
+        self.assertLess(size, 16_000,
+                        f"SKILL.md is {size} bytes, {size - 16_000} over the 16,000-byte budget -- "
                         "trim a line rather than raising the limit (see CONTRIBUTING.md)")
 
     # ------------------------------------------------- #234: child output is decoded as UTF-8
@@ -9677,6 +9839,14 @@ class DoctorDetectionTests(unittest.TestCase):
                                  ("the stage cache", ("render.py", "--cache"))):
             for needle in needles:
                 self.assertIn(needle, table, f"{feature}: the routing table never names {needle}")
+
+    def test_skill_md_sends_an_ordinary_edit_to_json_brief(self):
+        """#682: the brief document measured 0.29 of --json's bytes over eight ordinary edits
+        (docs/design-decisions.md, "After 4.18.0"), so the one-call paragraph asks for it and
+        names --json for the probe and the commands it leaves out."""
+        text = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        paragraph = " ".join(text.split("**One ordinary edit is one call.**", 1)[1].split("\n\n", 1)[0].split())
+        self.assertIn("run it with `--json-brief` (`--json` for the probe or commands)", paragraph)
 
     def test_skill_md_sanctions_one_label_for_a_partial_result(self):
         """1.17.1: a partial result is `Done:` with the shortfall in `Notes:`. Agents were
@@ -10990,6 +11160,156 @@ class Issue415Tests(unittest.TestCase):
                 decoded = subprocess.run(["ffmpeg", "-v", "error", "-i", str(kept), "-f", "null", "-"], capture_output=True, text=True)
                 self.assertEqual(decoded.stderr.strip(), "")
 
+    def test_an_avi_or_asf_output_of_b_frame_video_is_refused_before_ffmpeg_runs(self):
+        """#754: AVI and ASF store no presentation time, so the tools' B-frame H.264 written there
+        read back with none: the files completed, and `ffmpeg -ss 0` of them decoded no picture
+        (cut --accurate and export said verified: false, undecodable; audio, color, crop and the
+        rest said verified: true). loudness.py's copy of an MP4's H.264 into .avi did the same.
+        Refused now, real and dry run alike; a source without B-frames, and a copy of an AVI into
+        AVI, are still written, and read back with every frame. The sweep's .mpg rows (MPEG-PS
+        takes no AAC: kind ffmpeg after the encode started) are refused by the same table."""
+        d = self.dir("avi_out")
+        src, flat = d / "in.mp4", d / "flat.mp4"
+        for path, bf in ((src, "3"), (flat, "0")):
+            # 320x240: an ASF of a 160x90 clip reads back after a seek (the AVI does not either way)
+            ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=2", "-f", "lavfi", "-i", "sine=r=48000:d=2",
+                   "-c:v", "libx264", "-bf", bf, "-pix_fmt", "yuv420p", "-c:a", "aac", path)
+
+        def frames_after_seek(path):
+            out = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "0", "-i", str(path), "-map", "0:V:0",
+                                  "-f", "framecrc", "-"], capture_output=True, text=True).stdout
+            return sum(1 for ln in out.splitlines() if ln and not ln.startswith("#"))
+        # the premise, measured: the encoder line with B-frames reads back nothing, without them all 50.
+        # FFmpeg 9.1's ASF reads back after the seek (Windows CI, 9.1.0); its AVI does not
+        asf_reads = _common.ffmpeg_version() >= (9, 1)
+        for ext in (".avi", ".wmv"):
+            for bf, want in (("3", 50 if ext == ".wmv" and asf_reads else 0), ("0", 50)):
+                plain = d / f"plain{bf}{ext}"
+                ffmpeg("-i", src, "-c:v", "libx264", "-bf", bf, "-c:a", "aac", plain)
+                self.assertEqual(frames_after_seek(plain), want, (ext, bf))
+        cases = [("cut", ["--start", "0.2", "--end", "1.5", "--accurate"]), ("loudness", []),
+                 ("export", ["--preset", "youtube"]), ("audio", ["--voice", "light"]), ("metadata", ["--title", "t"])]
+        for ext in (".avi", ".wmv", ".asf"):
+            # every tool for AVI; for ASF, one encode and one copy (the table entry is shared)
+            for name, argv in cases if ext == ".avi" else cases[:2]:
+                for dry in ((), ("--dry-run",)):
+                    with self.subTest(ext=ext, tool=name, dry=bool(dry)):
+                        out = d / f"{name}{ext}"
+                        doc = json.loads(tool(name, src, *argv, *dry, "-o", out, "--json", check=False).stdout)
+                        self.assertEqual(doc["status"], "failed", doc.get("verification"))
+                        err = doc["error"]
+                        self.assertEqual((err["kind"], err["reason"]), ("input", "output_container_codecs"), err)
+                        self.assertIn("presentation time", err["message"])
+                        self.assertFalse(out.exists())
+        # MPEG-PS takes no AAC: every re-encoding tool failed in the muxer after the encode started
+        for name, argv in cases[:3]:
+            for dry in ((), ("--dry-run",)):
+                with self.subTest(ext=".mpg", tool=name, dry=bool(dry)):
+                    doc = json.loads(tool(name, src, *argv, *dry, "-o", d / f"{name}.mpg", "--json", check=False).stdout)
+                    self.assertEqual((doc["status"], doc["error"]["reason"]), ("failed", "output_container_codecs"), doc.get("error"))
+                    self.assertEqual(doc["error"]["details"]["encoders"], ["aac"])
+                    self.assertFalse((d / f"{name}.mpg").exists())
+        # still written: a copy of a source without B-frames, which reads back whole after a seek,
+        # and a copy of a B-frame AVI into AVI, which keeps what it had (its 50 frames read from
+        # the start, none after a seek, as the source's)
+        doc = json.loads(tool("loudness", flat, "-o", d / "flat.avi", "--json").stdout)
+        self.assertEqual((doc["status"], doc["verified"]), ("completed", True), doc.get("verification"))
+        self.assertEqual(frames_after_seek(d / "flat.avi"), 50)
+        doc = json.loads(tool("metadata", d / "plain3.avi", "--title", "t", "-o", d / "kept.avi", "--json").stdout)
+        self.assertEqual(doc["status"], "completed", doc.get("error"))
+        decoded = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(d / "kept.avi"), "-map", "0:V:0", "-f", "framecrc", "-"],
+                                 capture_output=True, text=True).stdout
+        self.assertEqual(sum(1 for ln in decoded.splitlines() if ln and not ln.startswith("#")), 50)
+
+    def test_an_flv_output_of_b_frame_video_is_refused_before_ffmpeg_runs(self):
+        """#762: FLV keeps its pts, but `ffmpeg -ss 0` of the tools' B-frame H.264 written there
+        said "could not seek" and decoded no picture, while 23 of the sweep's 26 tools said
+        verified: true. Refused now, real and dry run alike, an MP4's copy of B-frame video
+        included; a source without B-frames, and a copy of an FLV into FLV, are still written."""
+        d = self.dir("flv_out")
+        src, flat = d / "in.mp4", d / "flat.mp4"
+        for path, bf in ((src, "3"), (flat, "0")):
+            ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=2", "-f", "lavfi", "-i", "sine=r=48000:d=2",
+                   "-c:v", "libx264", "-bf", bf, "-pix_fmt", "yuv420p", "-c:a", "aac", path)
+
+        def frames(path, *seek):
+            out = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *seek, "-i", str(path), "-map", "0:V:0", "-f", "framecrc", "-"],
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+            return sum(1 for ln in out.splitlines() if ln and not ln.startswith("#"))
+        # the premise, measured: B-frames read back whole from the start and not at all after a seek,
+        # with or without FLV's keyframe index; without B-frames all 50 after the seek
+        for name, argv, want in (("bf3", ["-bf", "3"], 0), ("index", ["-bf", "3", "-flvflags", "add_keyframe_index"], 0),
+                                 ("bf0", ["-bf", "0"], 50)):
+            ffmpeg("-i", src, "-c:v", "libx264", *argv, "-c:a", "aac", d / f"{name}.flv")
+            self.assertEqual((frames(d / f"{name}.flv"), frames(d / f"{name}.flv", "-ss", "0")), (50, want), name)
+        for name, argv in (("cut", ["--start", "0.2", "--end", "1.5", "--accurate"]), ("cut", ["--start", "0.2", "--end", "1.5"]),
+                           ("color", ["--correct", "--contrast", "1.1"]), ("loudness", []), ("export", ["--preset", "youtube"])):
+            for dry in ((), ("--dry-run",)):
+                with self.subTest(tool=name, argv=argv, dry=bool(dry)):
+                    out = d / f"{name}.flv"
+                    doc = json.loads(tool(name, src, *argv, *dry, "-o", out, "--json", check=False).stdout)
+                    self.assertEqual(doc["status"], "failed", doc.get("verification"))
+                    err = doc["error"]
+                    self.assertEqual((err["kind"], err["reason"], err["details"]["container"]), ("input", "output_container_codecs", "flv"), err)
+                    self.assertIn("seek", err["message"])
+                    self.assertFalse(out.exists())
+        doc = json.loads(tool("loudness", flat, "-o", d / "flat.flv", "--json").stdout)
+        self.assertEqual(doc["status"], "completed", doc.get("error"))
+        self.assertEqual(frames(d / "flat.flv", "-ss", "0"), 50)
+        doc = json.loads(tool("metadata", d / "bf3.flv", "--title", "t", "-o", d / "kept.flv", "--json").stdout)
+        self.assertEqual(doc["status"], "completed", doc.get("error"))
+        self.assertEqual(frames(d / "kept.flv"), 50)
+
+    def test_nut_flv_and_mpegts_stream_lengths_are_read_from_their_packets(self):
+        """#762: NUT and FLV state no stream length (loudness.py: "the output reports no duration";
+        loop.py read NUT's last pts, 6.061 s, for 6.0), and MPEG-TS states its sound's from the
+        last PES timestamp, several AAC frames before the end (a copy cut read 1.259 s for 1.536 s
+        and failed stream_lengths). Each length is now where the stream's last packet ends, less
+        its start, measured here against every packet of the file."""
+        d = self.dir("packet_lengths")
+        src = d / "in.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x240:r=30:d=3", "-f", "lavfi", "-i", "sine=r=48000:d=3",
+               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", src)
+
+        def packet_lengths(path):
+            out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "packet=stream_index,pts_time,duration_time",
+                                  "-show_entries", "stream=index,codec_type,start_time,duration", "-of", "json", str(path)],
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace")
+            got = json.loads(out.stdout)
+            kinds = {s["index"]: s for s in got["streams"]}
+            ends = {}
+            for pk in got["packets"]:
+                i = pk["stream_index"]
+                ends[i] = max(ends.get(i, 0.0), float(pk["pts_time"]) + float(pk.get("duration_time") or 0))
+            return {kinds[i]["codec_type"]: (round(e - float(kinds[i]["start_time"]), 3), kinds[i].get("duration")) for i, e in ends.items()}
+        for ext in (".ts", ".m2ts", ".mts"):
+            with self.subTest(ext=ext):
+                out = d / f"cut{ext}"
+                doc = json.loads(tool("cut", src, "--start", "0.2", "--end", "1.5", "-o", out, "--json").stdout)
+                stated = packet_lengths(out)
+                # the premise: the header's estimate of the sound is several AAC frames short (over 0.25 s on
+                # 6.1, 0.23 s on Windows' 9.1: past and inside the 0.25 s tolerance), and each length is
+                # now read from the packets either way
+                self.assertGreater(stated["audio"][0] - float(stated["audio"][1]), 0.1, stated)
+                step = next(s for s in doc["verification"] if s["step"] == "stream_lengths")
+                self.assertEqual({k: round(v, 3) for k, v in step["measured"].items()}, {k: v[0] for k, v in stated.items()})
+                self.assertEqual((doc["mode"], doc["verified"], step["ok"]), ("copy", True, True), doc["verification"])
+        doc = json.loads(tool("loop", src, "--times", "2", "-o", d / "loop.nut", "--json").stdout)
+        stated = packet_lengths(d / "loop.nut")
+        self.assertEqual({k: v[1] for k, v in stated.items()}, {"video": None, "audio": None}, "the premise: NUT states no stream length")
+        step = next(s for s in doc["verification"] if s["step"] == "duration")
+        self.assertEqual(step["measured"], max(v[0] for v in stated.values()))
+        self.assertTrue(doc["verified"], doc["verification"])
+        doc = json.loads(tool("loudness", src, "-o", d / "level.nut", "--json").stdout)
+        step = next(s for s in doc["verification"] if s["step"] == "duration")
+        self.assertEqual(step.get("measured"), packet_lengths(d / "level.nut")["audio"][0], step)
+        # FLV, written here by ffmpeg since the tools refuse it for B-frames: probe.py reads the same
+        ffmpeg("-i", src, "-c", "copy", d / "copy.flv")
+        meta = json.loads(tool("probe", d / "copy.flv", "--json").stdout)
+        meta = meta[0] if isinstance(meta, list) else meta
+        self.assertEqual({k: round(meta[k]["duration"], 3) for k in ("video", "audio")},
+                         {k: v[0] for k, v in packet_lengths(d / "copy.flv").items()})
+
     def test_waveform_title_dry_run_says_its_planned_sizes_are_placeholders(self):
         """The dry run plans the title on a render it did not write: fontsize 0 in the plan,
         54 in the real run, and nothing said so."""
@@ -11495,6 +11815,45 @@ class TextAndJsonReaderTests(unittest.TestCase):
             with self.subTest(case):
                 self.assertEqual(asr.parse_srt(str(self.write(f"{case}.srt", body))), want)
 
+    def test_a_cue_of_full_width_digits_is_text_as_ffmpeg_reads_it(self):
+        """#765: before a timing line with no blank line above it, a cue whose text was "１２３" was
+        taken for the next cue's index (str.isdigit() takes full-width digits) and lost. ffmpeg's
+        SRT reader takes an index in 0-9 only and burns the line as text; so does parse_srt()."""
+        from _common import asr
+        src = self.write("full_width_text.srt", "1\n00:00:01,000 --> 00:00:02,000\n１２３\n"
+                                                "00:00:03,000 --> 00:00:04,000\nWorld\n")
+        want = [(1.0, 2.0, "１２３"), (3.0, 4.0, "World")]
+        self.assertEqual(asr.parse_srt(str(src)), want)
+        as_ffmpeg_reads_it = self.write("full_width_text_ffmpeg.srt",
+                                        sh("ffmpeg", "-v", "error", "-i", src, "-f", "srt", "-").stdout)
+        self.assertEqual(asr.parse_srt(str(as_ffmpeg_reads_it)), want)
+
+    def test_a_timing_line_in_other_digits_is_refused_before_ffmpeg_runs(self):
+        """#765: a timing line written in full-width digits read as valid to parse_srt() and to the
+        shared-grammar check, so the file went to ffmpeg, which refused it ("Invalid data found")
+        after the run had started, or burned the line as the previous cue's text. It is refused as
+        input before any command, dry run or not, with the way out. The same digits slipped through
+        two other checks of a caller's text that ffmpeg reads: a colour's @alpha and a .cube LUT."""
+        fw = "００:００:０３,０００ --> ００:００:０４,０００"
+        caption, clip = str(SCRIPTS / "caption.py"), str(self.clip)
+        for case, body in (("first", f"1\n{fw}\nHello\n"),
+                           ("after_a_blank", f"1\n00:00:00,500 --> 00:00:01,000\nHi\n\n2\n{fw}\nHello\n"),
+                           ("no_blank_line", f"1\n00:00:00,500 --> 00:00:01,000\nHi\n{fw}\nHello\n")):
+            for dry in (["--dry-run"], []):
+                with self.subTest(case=case, dry=bool(dry)):
+                    doc = self.refused_as_input(case, caption, clip, "--srt", f"{case}.srt", "--fast", "-o",
+                                                f"fw_{case}.mp4", *dry, files=[(f"{case}.srt", body)])
+                    self.assertIn("ASCII digits", doc["error"]["hint"])
+                    self.assertFalse(doc.get("commands"), "refused before any ffmpeg command")
+        rows = "\n".join(f"{r} {g} {b}" for b in (0, 1) for g in (0, 1) for r in (0, 1))
+        color, pad = str(SCRIPTS / "color.py"), str(SCRIPTS / "pad.py")
+        for case, argv, files in (
+                ("cube_size", [color, clip, "--lut", "s.cube"], [("s.cube", "LUT_3D_SIZE ２\n" + rows + "\n")]),
+                ("cube_rows", [color, clip, "--lut", "r.cube"], [("r.cube", "LUT_3D_SIZE 2\n" + rows.replace("1", "１") + "\n")]),
+                ("alpha", [pad, clip, "--end", "0.5", "--color", "red@0.５"], [])):
+            with self.subTest(case=case):
+                self.refused_as_input(case, *argv, "-o", f"{case}.mp4", "--dry-run", files=files)
+
     def test_a_cue_line_of_spaces_does_not_split_the_srt_it_is_written_to(self):
         from _common import asr
         out = self.work / "spaces.srt"
@@ -11926,7 +12285,7 @@ class NotMeasuredIsNotAValueTests(unittest.TestCase):
             said = re.search(r'"normalization_type"\s*:\s*"(\w+)"', err).group(1)
             self.assertEqual(_loudness.loudnorm_mode(stats, -14, -1, 11), said, stats)
         spiky = self.work / "spiky.wav"
-        ffmpeg("-f", "lavfi", "-i", "anoisesrc=d=8:a=0.02,volume='if(lt(mod(t,1),0.05),30,1)':eval=frame", "-ar", "48000", str(spiky))
+        ffmpeg("-f", "lavfi", "-i", "anoisesrc=d=8:a=0.02:seed=1,volume='if(lt(mod(t,1),0.05),30,1)':eval=frame", "-ar", "48000", str(spiky))
         doc, _ = self.doc("loudness", spiky, "-o", "spiky_n.wav")
         self.assertEqual(doc["result"]["loudnorm_mode"], "dynamic")
         self.assertIn("dynamic mode", doc["result"].get("note", ""))

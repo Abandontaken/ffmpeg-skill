@@ -35,6 +35,52 @@ INSTALL_HINTS = {
 }
 
 MCP_PROGRESS_ENV = "FFMPEG_SKILL_MCP_PROGRESS"
+# render.py's one-pass render (#357) to its own children, as MCP_PROGRESS_ENV is: no flag, so not in
+# the contract. {input, output, meta, recipe, vf, af}: probe(input) reads as `meta` says (the frame
+# an earlier stage plans), and the ffmpeg command that writes `output` is printed instead of run
+# (`recipe`) or reads `input` through the earlier stages' filters (`vf`, `af`)
+STAGE_ENV = "FFMPEG_SKILL_STAGE"
+
+
+def stage_spec() -> Dict[str, Any]:
+    try:
+        spec = json.loads(os.environ.get(STAGE_ENV) or "{}")
+    except ValueError:
+        return {}
+    return spec if isinstance(spec, dict) else {}
+
+
+def planned_input(path: str, meta: Dict[str, Any]) -> Dict[str, Any]:
+    spec = stage_spec()
+    if spec.get("meta") and os.path.abspath(path) == os.path.abspath(spec.get("input") or "") and meta.get("video"):
+        return dict(meta, video=dict(meta["video"], **spec["meta"]))
+    return meta
+
+
+def _joined(pre: str, own: Optional[str]) -> str:
+    """`pre` then the tool's own chain; a trailing rate filter goes first when `pre` is a graph,
+    where it would lose the last frame (chain_with_rate())."""
+    head, _, last = (own or "").rpartition(",")
+    if ";" in pre and last.startswith("fps="):
+        return ",".join(x for x in (last, pre, head) if x)
+    return ",".join(x for x in (pre, own) if x)
+
+
+def _stage_command(cmd: List[str], ctx: "Context") -> List[str]:
+    spec = stage_spec()
+    if not spec or len(cmd) < 2 or os.path.abspath(cmd[-1]) != os.path.abspath(spec.get("output") or "-"):
+        return cmd
+    if spec.get("recipe"):
+        sys.stdout.write(json.dumps({"status": "recipe", "command": list(cmd), "notes": ctx.notes, "diagnostics": {
+            "warnings": ctx.warnings, "fallbacks": ctx.fallbacks, "skipped": ctx.skipped}, **ctx.recipe_extra}) + "\n")
+        sys.exit(0)
+    cmd = list(cmd)
+    for flag in ("-vf", "-af"):
+        if spec.get(flag[1:]) and flag in cmd:
+            cmd[cmd.index(flag) + 1] = _joined(spec[flag[1:]], cmd[cmd.index(flag) + 1])
+        elif spec.get(flag[1:]):
+            cmd[-1:-1] = [flag, spec[flag[1:]]]
+    return cmd
 _PROGRESS_PREFIX = "[ffmpeg-skill progress] "
 
 # For an FFmpeg that is on PATH but older than MIN_FFMPEG (#467 A226): reinstalling the
@@ -400,7 +446,7 @@ class Context:
                  "notes", "warnings", "fallbacks", "skipped", "audit_log", "stage_verification", "first_input", "audio_inputs", "video_inputs",
                  "source_timecode", "smpte_hint", "delivered", "expected_timecode", "time_mapped", "watched", "temp_dirs", "side_deliveries",
                  "_stream_copy_outputs", "_encoded_media", "measured_plan_inputs", "plan_generated_inputs",
-                 "sequence_frames_sha256", "encode_policy")
+                 "sequence_frames_sha256", "encode_policy", "recipe_extra")
 
     def __init__(self) -> None:
         self.reset()
@@ -461,6 +507,7 @@ class Context:
         # tool reported, tagged with `stage`, which emit() adds to this result's own so that
         # `verified` is the conjunction of every stage's (absorb_stage())
         self.stage_verification: List[Dict[str, Any]] = []
+        self.recipe_extra: Dict[str, Any] = {}  # what a stage adds to its recipe for render.py's one-pass render (#357)
 
 
 STATE = Context()
@@ -1502,12 +1549,25 @@ _CODEC_OPTION_RE = re.compile(r"^-(?:c|codec)(?::([va])(?::\d+)?)?$|^-(v|a)codec
 
 
 # What each muxer takes, as (video encoders, sound encoders, what to say, the way out), by extension.
+# AVI and ASF store no presentation time, so the B-frame line of the H.264/HEVC encoders reads back
+# with none (#754) and a seek, `ffmpeg -ss 0` included, can decode no picture (ProRes in ASF none at all).
+_NO_PTS = "which stores no presentation time for B-frame H.264/HEVC, so a reader that seeks (ffmpeg -ss 0 included) can decode no picture from it"
+_NO_PTS_HINT = "name a .mp4, .mov or .mkv output"
 _CONTAINER_ENCODERS = {
     ".webm": (_WEBM_VIDEO_ENCODER_RE, _WEBM_AUDIO_ENCODER_RE, "WebM, which holds only VP8/VP9/AV1 video and Opus/Vorbis sound",
               "name a .mp4, .mov or .mkv output (Matroska holds what WebM refuses); a transparent VP9 WebM is --keep-alpha --alpha-codec vp9 or export.py --preset vp9-alpha"),
-    ".mxf": (re.compile(r"^(?:mpeg2video|dnxhd)$"), re.compile(r"^pcm_\w+$"), "MXF, which holds MPEG-2/DNxHD video and PCM sound (H.264 writes dts it rejects)",
+    ".mxf": (re.compile(r"^(?:mpeg2video|dnxhd)$"), re.compile(r"^pcm_\w+$"),
+             "MXF, which holds MPEG-2/DNxHD video and PCM sound (the tools' B-frame H.264 is stored without its reorder, so a read-back loses a frame)",
              "name a .mov (--codec prores) or .mkv output; cut.py without --accurate keeps an MXF's own streams"),
+    ".avi": (re.compile(r"^(?!(?:libx26[45]|h264_\w+|hevc_\w+)$)"), re.compile(""), "AVI, " + _NO_PTS, _NO_PTS_HINT),
+    ".wmv": (re.compile(r"^(?!(?:libx26[45]|h264_\w+|hevc_\w+|prores\w*)$)"), re.compile(""), "ASF, " + _NO_PTS, _NO_PTS_HINT),
 }
+_CONTAINER_ENCODERS[".mpg"] = _CONTAINER_ENCODERS[".mpeg"] = (re.compile(""), re.compile(r"^(?:mp2|libtwolame|libmp3lame|mp3|ac3|dca|pcm_dvd|pcm_s16be)$"),
+    "MPEG-PS, which holds MP1/MP2/MP3, AC-3, DTS and DVD PCM sound", "name a .mp4, .mov, .mkv or .ts output")
+_CONTAINER_ENCODERS[".asf"] = _CONTAINER_ENCODERS[".wmv"]
+# FLV keeps the pts, but a seek to the start of B-frame H.264/HEVC fails and reading resumes past the keyframe (#762)
+_CONTAINER_ENCODERS[".flv"] = (_CONTAINER_ENCODERS[".avi"][0], re.compile(""), "FLV, where a seek to the start of B-frame "
+                               "H.264/HEVC fails, so a reader that seeks (ffmpeg -ss 0 included) decodes no picture from it", _NO_PTS_HINT)
 
 
 def _an_input_has(cmd: Sequence[str], kind: str) -> bool:
@@ -1543,10 +1603,28 @@ def _an_input_has(cmd: Sequence[str], kind: str) -> bool:
     return False
 
 
+def _copies_reordered_video(cmd: Sequence[str]) -> bool:
+    """True when an input of `cmd` from another container than the output's has B-frame video
+    (ffprobe's has_b_frames): loudness.py copied an MP4's H.264 into .avi, which kept no pts for
+    it (#754). A copy from the output's own container keeps what it had; a failed read is no."""
+    for path in shape_of(cmd).inputs:
+        if os.path.isfile(path) and _CONTAINER_ENCODERS.get(os.path.splitext(path)[1].lower()) is not _CONTAINER_ENCODERS[os.path.splitext(cmd[-1])[1].lower()]:
+            probe_cmd = guard_input_protocols([shutil.which("ffprobe") or "ffprobe", "-v", "error", "-select_streams", "V:0",
+                                               "-show_entries", "stream=has_b_frames", "-of", "csv=p=0", file_arg(path)])
+            try:
+                proc = subprocess.run(probe_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_probe_limit())
+                if proc.stdout.strip() not in ("", "0"):
+                    return True
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+    return False
+
+
 def _check_container_codecs(cmd: Sequence[str]) -> None:
-    """A `.webm` or `.mxf` output whose command encodes what the muxer cannot hold (the tools' H.264/HEVC
-    and AAC lines) is refused before anything runs, dry runs included, not after the encode started
-    (#488, MXF #736). A stream copy is left to the muxer: what it copies is not named in the command."""
+    """A `.webm`, `.mxf`, `.avi`, `.wmv`/`.asf`, `.flv` or `.mpg` output whose command encodes what the muxer
+    cannot hold (the tools' H.264/HEVC and AAC lines) is refused before anything runs, dry runs included, not
+    after the encode started (#488, MXF #736, AVI/ASF/MPEG-PS #754, FLV #762). A stream copy is left to the
+    muxer, except a copy of B-frame video into AVI/ASF/FLV (_copies_reordered_video())."""
     output = cmd[-1]
     rule = _CONTAINER_ENCODERS.get(os.path.splitext(output)[1].lower())
     if not rule:
@@ -1559,11 +1637,13 @@ def _check_container_codecs(cmd: Sequence[str]) -> None:
         stream, value = m.group(1) or m.group(2), cmd[i + 1]
         if value != "copy" and stream and not rule[0 if stream == "v" else 1].match(value):
             refused.append((stream, value))
+        elif value == "copy" and stream != "a" and rule[3] is _NO_PTS_HINT and _copies_reordered_video(cmd):
+            refused.append(("v", "a copy of B-frame video"))
     # only for a stream the output will have: asked last, and only when something would be refused
     refused = [value for stream, value in dict.fromkeys(refused) if _an_input_has(cmd, stream)]
     if refused:
         refuse("input", "output_container_codecs",
-               f"output {output!r} is {rule[2]}; this tool encodes {' and '.join(refused)} for it",
+               f"output {output!r} is {rule[2]}; this tool writes {' and '.join(refused)} for it",
                hint=rule[3], output=output, container=output.rsplit(".", 1)[1].lower(), encoders=refused)
 
 
@@ -2736,13 +2816,12 @@ def stream_copy_output(ctx: Context, output: str) -> bool:
                 and owned_identity(output) == identity)
 
 
-# FFmpeg 9.1 made a new coder (`nmr`) the AAC encoder's default, and it never returns on some
-# sound: mono at 192k behind 0.1 s or 2.5 s of silence ran until the time limit, a file of 48
-# bytes (#659; 64k to 160k, 256k, stereo and no silence all ended). From 9.1 on, every AAC track is
-# written with the coder that was the default until then, as on every older build; a command that
-# names a coder keeps it. `version` is for the test: the build on PATH otherwise.
+# FFmpeg 9.1's AAC encoder never returns on some mono sound with its new default coder (`nmr`)
+# and with `twoloop`, the default until 9.0 (a retimed track led by silence, at 160k and 192k;
+# #659). `fast` ended on every case measured, so from 9.1 on every AAC track names it; a command
+# that names a coder keeps it. `version` is for the test: the build on PATH otherwise.
 def pin_aac_coder(cmd: Sequence[str], version: "Optional[Tuple[int, int]]" = None) -> List[str]:
-    return [x for i, a in enumerate(cmd) for x in ([a, "-aac_coder", "twoloop"] if a == "aac" and i and "-aac_coder" not in cmd and (version or ffmpeg_version()) >= (9, 1) and re.fullmatch(r"-(c|codec):a(:\d+)?|-acodec", cmd[i - 1]) else [a])]
+    return [x for i, a in enumerate(cmd) for x in ([a, "-aac_coder", "fast"] if a == "aac" and i and "-aac_coder" not in cmd and (version or ffmpeg_version()) >= (9, 1) and re.fullmatch(r"-(c|codec):a(:\d+)?|-acodec", cmd[i - 1]) else [a])]
 
 
 def run(cmd: Sequence[str], *, quiet: bool = False, check: bool = True, ctx: "Optional[Context]" = None) -> subprocess.CompletedProcess:
@@ -2766,7 +2845,7 @@ def run(cmd: Sequence[str], *, quiet: bool = False, check: bool = True, ctx: "Op
         # that conversion as a -vf; it joins the tool's own graph here, before anything records
         # or runs the command (color.py imports this module, hence the late import)
         from _common.color import fold_bt709_matrix
-        cmd = pin_aac_coder(fold_bt709_matrix(cmd))
+        cmd = _stage_command(pin_aac_coder(fold_bt709_matrix(cmd)), ctx)
         _check_no_overwrite_input(cmd)
         _check_output_path(cmd)
         _check_output_extension(cmd)

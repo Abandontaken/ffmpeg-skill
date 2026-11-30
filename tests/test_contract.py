@@ -247,6 +247,51 @@ class ContractTests(unittest.TestCase):
                               f"{path.relative_to(ROOT)}: states tool count(s) {sorted(counts)}, "
                               f"but scripts/ actually has {real_count} public tools -- update the stale wording")
 
+    @staticmethod
+    def _og():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("og", ROOT / "brand" / "og.py")
+        og = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(og)
+        return og
+
+    def test_the_social_card_says_the_contracts_tool_count(self):
+        """brand/og.png, and the copy the site serves, is a picture: "42 local FFmpeg tools · 12 stable"
+        in it is text no count check read, so a change of the tool count left it behind. brand/og.py
+        draws it with the numbers read from the contract and records that line in the PNG; the line
+        must be the contract's in both copies, and README's alt text for it must say the same. When
+        the count changes this fails until `python3 brand/og.py` draws the card again."""
+        og = self._og()
+        n, stable = og.counts()
+        line = og.card_text()
+        self.assertTrue(line.startswith(f"{n} local FFmpeg tools · {stable} stable · "))
+        for path in (og.OUT, *og.COPIES):
+            self.assertEqual(og.read_text(path), line, f"{path.relative_to(ROOT)}: the card's text is not the contract's; run python3 brand/og.py")
+        alt = re.search(r'<img src="brand/og\.png"[^>]*\balt="([^"]*)"', (ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertTrue(alt, "README.md: no <img> of brand/og.png with an alt text")
+        self.assertIn(f"{n} local FFmpeg tools, {stable} stable", alt.group(1))
+
+    def test_the_social_card_generator_draws_the_line_it_records(self):
+        """brand/og.py draws a 1280x640 card and records in it the line it drew. Skipped where the
+        fonts it draws with or drawtext are not installed."""
+        og = self._og()
+        fonts = og.font_files(None)
+        filters = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True, encoding="utf-8").stdout
+        if not fonts or not re.search(r"\sdrawtext\s", filters):
+            self.skipTest("brand/og.py needs drawtext and the Inter and JetBrains Mono fonts")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "og.png"
+            og.render(out, "41 local FFmpeg tools · 12 stable · your agent does the work", fonts)
+            self.assertEqual(int.from_bytes(out.read_bytes()[16:20], "big"), og.W)
+            self.assertEqual(int.from_bytes(out.read_bytes()[20:24], "big"), og.H)
+            self.assertEqual(og.read_text(out), "41 local FFmpeg tools · 12 stable · your agent does the work")
+            pixels = lambda: subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-f", "md5", "-"], capture_output=True, text=True, encoding="utf-8").stdout
+            before = pixels()
+            og.write_text(out, "again")  # a second record replaces the first and leaves the pixels
+            self.assertEqual(og.read_text(out), "again")
+            self.assertEqual(out.read_bytes().count(b"tEXtffmpeg-skill:text"), 1)
+            self.assertEqual(pixels(), before)
+
     def test_the_why_42_faq_table_matches_the_tools_section_and_the_mcp_core(self):
         """README's "Why 42 tools?" answer restates two facts held elsewhere: which group each
         tool sits in (the Tools section) and which 12 tools/list shows by default
@@ -2597,9 +2642,9 @@ sys.exit(fit.main())
         # 2026-11-22 (#420, the owner's request): +500 each for audio.py's three --track options (about 505 bytes
         # in the listing; the full profile had 50 bytes of room, the default 250)
         profiles = (
-            ({}, 12, 76_800),  # +200 for render.py --staged (#357, 76750 measured), +500 for render.py --preview, cut.py --audition and --audition-seconds (#581 part 2, 76569 measured), +150 for check.py --expect-audio-changed (#442), +650 for cut.py --words and its five options (#449), +200 for check.py --expect-removed (#442, 162 bytes), +500 for fit.py --zoom and its three options (#647, 74913 measured), +300 for silence.py --audition and --audition-seconds (#581, 75214 measured), +300 for render.py --compare-project (#442 phase 4), +200 for fit.py --rect (#683, 75745 measured), +200 for check.py --change-grid (#442, 75926 measured), +100 for caption.py's cue ended with the picture (#776, 76016 measured)
-            ({"FFMPEG_SKILL_MCP_FULL": "1"}, 41, 195_200),  # +300 for scenes.py --find, --words and --nth (#692, 195092 measured), +100 for join.py --transition none by default (#681, 194826 measured), +100 for render.py --staged (#357, 194781 measured), +200 for render.py --preview and cut.py --audition (#581 part 2, 194600 measured), +500 more for color.py --source-alpha-mode (#453), +200 for check.py --expect-removed (#442), +400 for fit.py --zoom (#647, 196549 measured), +300 for silence.py --audition (#581, 196850 measured), +300 for render.py --compare-project (#442 phase 4); 41 tools, crop an alias not listed (#683, 194151 measured), +100 for main at 4.20.2 (194215 measured), +100 for check.py --change-grid (#442, 194412 measured)
-            ({"FFMPEG_SKILL_MCP_TOOLS": "probe,cut,fit,export,check"}, 5, 27_000),  # +300 for cut.py --audition and --audition-seconds (#581 part 2, 26943 measured), +600 for the same and check.py --expect-audio-changed (#442, #449), +200 for --expect-removed (#442), +500 for fit.py --zoom (#647, 26194 measured), +200 for fit.py --rect (#683, 26404 measured), +100 for check.py --change-grid (#442, 26616 measured)
+            ({}, 12, 80_700),  # +1100 for audio.py --gain-envelope, --gain-point, --gain-interpolation and --gain-envelope-target (#808, 79207 measured), +100 for #804 and #809 together (79516 measured), +700 for audio.py --eq, --eq-file and --eq-max-gain (#804, 78856 measured), +600 for audio.py --pan, --pan-law, --music-pan and --effects-pan (#809, 78758 measured), +400 for fit.py --crop-path and --crop-path-interp (#803, 77153 measured), +100 for #805 and #806 together (77707 measured), +600 for loudness.py --bands, --stereo-width, --per-channel, --start and --end (#805, 77394 measured), +300 for audio.py --limit-mode (#806, 77075 measured), +200 for render.py --staged (#357, 76750 measured), +500 for render.py --preview, cut.py --audition and --audition-seconds (#581 part 2, 76569 measured), +150 for check.py --expect-audio-changed (#442), +650 for cut.py --words and its five options (#449), +200 for check.py --expect-removed (#442, 162 bytes), +500 for fit.py --zoom and its three options (#647, 74913 measured), +300 for silence.py --audition and --audition-seconds (#581, 75214 measured), +300 for render.py --compare-project (#442 phase 4), +200 for fit.py --rect (#683, 75745 measured), +200 for check.py --change-grid (#442, 75926 measured), +100 for caption.py's cue ended with the picture (#776, 76016 measured)
+            ({"FFMPEG_SKILL_MCP_FULL": "1"}, 41, 199_600),  # +1200 for audio.py --gain-envelope and its three options (#808, 197997 measured), +800 for audio.py --eq, --eq-file and --eq-max-gain (#804, 197646 measured), +700 for audio.py --pan, --pan-law, --music-pan and --effects-pan (#809, 197548 measured), +400 for fit.py --crop-path and --crop-path-interp (#803, 195943 measured), +600 for loudness.py --bands and its four options (#805, 196184 measured), +300 for audio.py --limit-mode (#806, 195865 measured), +400 for speedramp.py --speed, --start and --end (#676, 195184 measured), +300 for scenes.py --find, --words and --nth (#692, 195092 measured), +100 for join.py --transition none by default (#681, 194826 measured), +100 for render.py --staged (#357, 194781 measured), +200 for render.py --preview and cut.py --audition (#581 part 2, 194600 measured), +500 more for color.py --source-alpha-mode (#453), +200 for check.py --expect-removed (#442), +400 for fit.py --zoom (#647, 196549 measured), +300 for silence.py --audition (#581, 196850 measured), +300 for render.py --compare-project (#442 phase 4); 41 tools, crop an alias not listed (#683, 194151 measured), +100 for main at 4.20.2 (194215 measured), +100 for check.py --change-grid (#442, 194412 measured)
+            ({"FFMPEG_SKILL_MCP_TOOLS": "probe,cut,fit,export,check"}, 5, 27_400),  # +400 for fit.py --crop-path and --crop-path-interp (#803, 27326 measured), +300 for cut.py --audition and --audition-seconds (#581 part 2, 26943 measured), +600 for the same and check.py --expect-audio-changed (#442, #449), +200 for --expect-removed (#442), +500 for fit.py --zoom (#647, 26194 measured), +200 for fit.py --rect (#683, 26404 measured), +100 for check.py --change-grid (#442, 26616 measured)
         )
         for env, count, limit in profiles:
             with self.subTest(env=env), unittest.mock.patch.dict(os.environ, env):
@@ -2859,6 +2904,89 @@ sys.exit(fit.main())
         self.assertIn("\n## 9.9.9 — a new topic\n", out)
         self.assertIn("- [9.9.9 — a new topic](#999--a-new-topic)", out)
         self.assertIn("docs/design-decisions.md", (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+        # the decisions after the file's last section are files in docs/design-decisions.d/
+        self.assertEqual(idx.problems(text, idx.entries()), [])
+        self.assertTrue(idx.entries(), "docs/design-decisions.d/ holds the decisions added since the split")
+
+    def test_two_decisions_add_files_without_a_conflict(self):
+        """Every PR appended its `## After X.Y.Z` section to the end of docs/design-decisions.md and
+        a line to its contents list, so each merge made every other open PR conflict there and
+        re-run CI. A decision is a file under docs/design-decisions.d/: two branches that each add
+        one merge with no conflict and touch no shared line; a section appended to the file fails
+        the check with the command that moves it; and move_decisions.py turns a branch that
+        appended (and also edited an older section) into one that adds a file and keeps its edit,
+        which then merges with main without a conflict."""
+        import importlib.util
+        import tempfile
+        mods = {}
+        for name in ("design_decisions_index", "move_decisions", "build_pages"):
+            spec = importlib.util.spec_from_file_location(name, ROOT / ".github" / "scripts" / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mods[name])
+        idx, mover = mods["design_decisions_index"], mods["move_decisions"]
+        last = idx.LAST_SECTION
+        entry = lambda h: f"## {h}\n\n- **A decision.** Why. Test: `test_x`.\n"
+        # the checks: name, one heading, no repeat of the file's or another entry's, no Unreleased
+        base = f"# T\n\n## Time limits\n\nx\n\n## {last}\n\n- old.\n"
+        self.assertEqual(idx.problems(base, [("2026-11-28-a.md", entry("After 1.0.0 — a"))]), [])
+        self.assertEqual(len(idx.problems(base + "\n## After 9.9.9 — appended\n\nx\n", [])), 1)
+        self.assertIn("move_decisions.py", idx.problems(base + "\n## After 9.9.9 — appended\n", [])[0])
+        for name, body in (("a.md", entry("After 1.0.0 — a")), ("2026-11-28-A.md", entry("After 1.0.0 — a")),
+                           ("2026-11-28-a.md", entry("After 1.0.0 — a") + "\n## Second\n"),
+                           ("2026-11-28-a.md", "intro\n\n" + entry("After 1.0.0 — a")),
+                           ("2026-11-28-a.md", entry("Time limits")), ("2026-11-28-a.md", entry("Unreleased — a"))):
+            self.assertEqual(len(idx.problems(base, [(name, body)])), 1, (name, body))
+        self.assertEqual(len(idx.problems(base, [("2026-11-28-a.md", entry("X")), ("2026-11-28-b.md", entry("X"))])), 1)
+        # the site's page: a contents list, then every entry; no hand-kept list anywhere
+        page = idx.page([("2026-11-28-a.md", entry("After 1.0.0 — a (#5)")), ("2026-11-29-b.md", entry("After 1.0.0 — b"))])
+        self.assertIn("- [After 1.0.0 — a (#5)](#after-100--a-5)\n- [After 1.0.0 — b](#after-100--b)\n\n## After 1.0.0 — a (#5)", page)
+        self.assertIn("docs/design-decisions.d/README.md", mods["build_pages"].PAGES)
+        main_text = (ROOT / "docs" / "design-decisions.md").read_text(encoding="utf-8")
+        self.assertIn("(design-decisions.d/)", main_text[:main_text.index(idx.START)], "the file's opening points to the directory")
+        with tempfile.TemporaryDirectory() as repo:
+            env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+            run = lambda *a: subprocess.run(["git", "-C", repo, *a], env=env, check=True, capture_output=True, text=True).stdout
+            root = Path(repo)
+            path, directory = root / "docs" / "design-decisions.md", root / "docs" / "design-decisions.d"
+            directory.mkdir(parents=True)
+            (directory / "README.md").write_text("format\n", encoding="utf-8")
+            path.write_text(idx.apply(base), encoding="utf-8")
+            run("init", "-q", "-b", "main"); run("add", "-A"); run("commit", "-q", "-m", "base")
+            # a branch opened before the split: an edit of an older section, a section and its
+            # contents line appended
+            run("checkout", "-q", "-b", "old", "main")
+            old = path.read_text(encoding="utf-8").replace("\nx\n", "\nx, edited\n", 1)
+            old = old.replace(f"\n{idx.END}", "\n- [After 2.0.0 — appended (#7)](#after-200--appended-7)\n" + idx.END, 1)
+            path.write_text(old + "\n## After 2.0.0 — appended (#7)\n\n- new.\n  more.\n", encoding="utf-8")
+            run("commit", "-q", "-am", "old style")
+            for n in (2, 3):
+                run("checkout", "-q", "-b", f"b{n}", "main")
+                (directory / f"2026-11-28-{n}.md").write_text(entry(f"After 2.0.0 — decision {n}"), encoding="utf-8")
+                run("add", "-A"); run("commit", "-q", "-m", f"decision {n}")
+                self.assertEqual(run("diff", "--name-only", "main", f"b{n}").split(), [f"docs/design-decisions.d/2026-11-28-{n}.md"])
+            run("checkout", "-q", "b2")
+            run("merge", "-q", "--no-edit", "b3")  # check=True: a conflict fails here
+            self.assertEqual(idx.problems(path.read_text(encoding="utf-8"), idx.entries(directory)), [])
+            run("checkout", "-q", "main"); run("merge", "-q", "--no-edit", "b2")
+            # the old branch would conflict with main at the file's end if it had appended to it;
+            # moved, it adds a file and keeps its edit
+            run("checkout", "-q", "old")
+            self.assertTrue(idx.problems(path.read_text(encoding="utf-8"), []))
+            proc = subprocess.run([sys.executable, str(ROOT / ".github" / "scripts" / "move_decisions.py"), "--base", "main",
+                                   "--date", "2026-11-29"], cwd=repo, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            moved = directory / "2026-11-29-7-appended.md"
+            self.assertEqual(moved.read_text(encoding="utf-8"), "## After 2.0.0 — appended (#7)\n\n- new.\n  more.\n")
+            self.assertEqual(path.read_text(encoding="utf-8"), idx.apply(base).replace("\nx\n", "\nx, edited\n", 1))
+            run("add", "-A"); run("commit", "-q", "-m", "moved")
+            run("merge", "-q", "--no-edit", "main")  # check=True: a conflict fails here
+            self.assertEqual(idx.problems(path.read_text(encoding="utf-8"), idx.entries(directory)), [])
+            self.assertEqual(len(idx.entries(directory)), 3)
+            # nothing left to move: a second run changes nothing
+            again = subprocess.run([sys.executable, str(ROOT / ".github" / "scripts" / "move_decisions.py"), "--base", "main"],
+                                   cwd=repo, capture_output=True, text=True)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertEqual(run("status", "--porcelain"), "")
 
     def test_release_contract_md_bump_moves_only_the_current_version(self):
         """.github/scripts/bump_contract_md.py (release.yml's auto-bump): only the two
@@ -3939,8 +4067,168 @@ sys.exit(fit.main())
             self.assertEqual(len(parts), n)
             self.assertEqual(sorted(j for p in parts for j in p), sorted(work), n)
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertEqual(ci.count("--part ${{ matrix.part }}/3"), 2)
-        self.assertEqual(ci.count("part: [1, 2, 3]"), 2)
+        # three jobs since #680: Linux, macOS/Windows, the FFmpeg 7.1 container
+        self.assertEqual(ci.count("--part ${{ matrix.part }}/3"), 3)
+        self.assertEqual(ci.count("part: [1, 2, 3]"), 3)
+
+    @staticmethod
+    def _ci_jobs(text):
+        """A workflow's jobs as {name: its text}: two-space keys under `jobs:` (no YAML parser in the
+        standard library, and CI's Python has none installed)."""
+        body = text[text.index("\njobs:\n") + 7:]
+        heads = list(re.finditer(r"(?m)^  ([\w-]+):\n", body))
+        return {m.group(1): body[m.end():(heads[i + 1].start() if i + 1 < len(heads) else len(body))]
+                for i, m in enumerate(heads)}
+
+    def test_ci_runs_macos_and_windows_after_a_green_linux_stage_680(self):
+        """#680: a pull request that breaks a test goes red on Linux (1x) without starting a macOS
+        (10x) or Windows (2x) job. Stage 2 `needs:` both Linux jobs and, on a pull request, runs only
+        when both succeeded; on main and on a manual run it runs whatever they said. Split by OS, the
+        two test jobs are the matrix the single job had (3 OSes x py3.10 + Linux py3.13, 3 parts each)
+        under the same names, with the same shared steps, and every part runs the changed area first."""
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        jobs = self._ci_jobs(ci)
+        self.assertEqual(sorted(jobs), ["test", "test-ffmpeg-7", "test-macos-windows"])
+        linux, other, seven = jobs["test"], jobs["test-macos-windows"], jobs["test-ffmpeg-7"]
+        for job in (linux, seven):
+            self.assertNotIn("needs:", job)
+        self.assertIn("    needs: [test, test-ffmpeg-7]\n", other)
+        cond = re.search(r"(?m)^    if: \$\{\{ (.*) \}\}$", other).group(1)
+        self.assertEqual(cond, "!cancelled() && (github.event_name != 'pull_request' || "
+                               "(needs.test.result == 'success' && needs.test-ffmpeg-7.result == 'success'))")
+
+        def axis(job, key):
+            return re.findall(r"[\w.-]+", re.search(rf"(?m)^        {key}: \[(.*)\]$", job).group(1))
+        self.assertNotIn("include:", linux + other)
+        combos = {(o, py, n) for job in (linux, other) for o in axis(job, "os") for py in axis(job, "python")
+                  for n in axis(job, "part")}
+        before = {(o, "3.10", n) for o in ("ubuntu-latest", "macos-latest", "windows-latest") for n in "123"}
+        self.assertEqual(combos, before | {("ubuntu-latest", "3.13", n) for n in "123"})
+        self.assertEqual(axis(linux, "os"), ["ubuntu-latest"])
+        self.assertEqual(axis(other, "os"), ["macos-latest", "windows-latest"])
+        self.assertEqual(axis(seven, "part"), ["1", "2", "3"])
+        name = "    name: test (${{ matrix.os }}, py${{ matrix.python }}, ${{ matrix.part }}/3)\n"
+        self.assertIn(name, linux)
+        self.assertIn(name, other)
+
+        def steps(job):
+            # each step without the comments and blank lines that follow it (they lead the next item)
+            return {s.split("\n", 1)[0]: re.sub(r"(?:\n[ \t]*(?:#.*)?)+$", "", s.rstrip("\n"))
+                    for s in re.split(r"(?m)^(?=      - )", job[job.index("    steps:\n"):])[1:]}
+        a, b = steps(linux), steps(other)
+        shared = set(a) & set(b)
+        for head in shared:
+            self.assertEqual(a[head], b[head], head)
+        for head in ("      - name: ffmpeg version, listings and doctor", "      - run: node bin/install.js"):
+            self.assertIn(head, shared)
+        self.assertTrue(any("actions/checkout@" in h for h in shared) and any("upload-artifact@" in h for h in shared))
+        self.assertIn("      - name: Install ffmpeg (Linux)", a)
+        self.assertIn("      - name: Cross-module -k and reverse-order test isolation (Linux)", a)
+        self.assertTrue({"      - name: Install ffmpeg (macOS)", "      - name: Install ffmpeg (Windows)"} <= set(b))
+        self.assertNotIn("      - name: Install ffmpeg (Linux)", b)
+        for job in (linux, other, seven):
+            self.assertRegex(job, r"(?m)^      - run: python3? tests/run_parallel\.py --part \$\{\{ matrix\.part \}\}/3 --first git:HEAD\^1$")
+
+    def test_run_parallel_first_maps_every_script_to_its_tests_and_only_reorders_680(self):
+        """#680: `run_parallel.py --first` starts the modules that test a changed file first. The map is
+        read from the tests (covering_modules()), so every tool, shared module and the MCP server is in
+        it with at least one test module; a file that is in none fails here, not by running last."""
+        sys.path.insert(0, str(ROOT / "tests"))
+        try:
+            import run_parallel
+        finally:
+            sys.path.remove(str(ROOT / "tests"))
+        cover = run_parallel.covering_modules()
+        files = sorted(p.relative_to(ROOT).as_posix() for p in (*SCRIPTS.glob("*.py"), *SCRIPTS.glob("_common/*.py")))
+        self.assertEqual(sorted(cover), sorted(files + ["mcp/server.py"]))
+        modules = set(run_parallel.all_modules())
+        for path, mods in cover.items():
+            self.assertTrue(mods, f"no test module names {path}: give it a test")
+            self.assertLessEqual(set(mods), modules, path)
+        self.assertEqual(cover["scripts/verify.py"][0], "test_analysis")
+        # a shared module no test names is reached through the tools that import it (cut.py and
+        # silence.py); its name is built here so that this test does not name it
+        self.assertIn("test_audio", cover["scripts/_common/" + "wor" + "ds.py"])
+        first = run_parallel.first_modules("scripts/audio.py,README.md\ntests/test_editing.py test_guards")
+        self.assertEqual(first[:3], [cover["scripts/audio.py"][0], "test_editing", "test_guards"])
+        self.assertEqual(len(first), len(set(first)))
+        self.assertEqual(run_parallel.first_modules(""), [])
+        self.assertEqual(run_parallel.first_modules("docs/contract.md tests/test_gone.py"), [])
+        with self.assertRaises(ValueError):
+            run_parallel.first_modules("test_nope")
+        # a revision git cannot read is said, and nothing moves
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(run_parallel.first_modules("git:no-such-revision-680"), [])
+        self.assertIn("git diff failed", out.getvalue())
+        proc = subprocess.run([sys.executable, str(ROOT / "tests" / "run_parallel.py"), "--first", "test_nope"],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("no test module", proc.stderr)
+
+    def test_ffmpeg_next_runs_weekly_and_reports_a_failure_in_one_issue_680(self):
+        """#680: the newest FFmpeg on the Windows feed is tried every week, and a run that fails or
+        hangs opens or comments on one issue with the version and the failing tests. Only the report
+        job writes, with `issues: write` alone and nothing checked out; a pull request run and a
+        cancelled one report nothing; a manual run can take the failure path on purpose."""
+        wf = (ROOT / ".github" / "workflows" / "ffmpeg-next.yml").read_text(encoding="utf-8")
+        triggers = wf[wf.index("\non:\n"):wf.index("\nconcurrency:")]
+        self.assertRegex(triggers, r'\n  schedule:\n(?:    #.*\n)*    - cron: "\d+ \d+ \* \* [0-6]"\n')
+        self.assertIn("      force_failure:\n", triggers)
+        jobs = self._ci_jobs(wf)
+        self.assertEqual(sorted(jobs), ["probe", "report"])
+        probe, report = jobs["probe"], jobs["report"]
+        self.assertNotIn("permissions:", probe)
+        self.assertNotRegex(probe, r":\s*write\b")
+        self.assertRegex(report, r"\n    permissions:\n      issues: write\n    steps:\n")
+        self.assertEqual(len(re.findall(r":\s*write\b", report)), 1)
+        self.assertNotIn("uses:", report)  # nothing checked out, no action: gh and the run's token
+        self.assertIn("    needs: probe\n", report)
+        self.assertIn("    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.probe.result == 'failure' }}\n", report)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", report)
+        # untrusted text (a version line, test names) reaches the script as environment, never as code
+        script = report[report.index("        run: |"):]
+        self.assertNotIn("${{", script)
+        for key in ("VERSION: ${{ needs.probe.outputs.version }}", "FAILED: ${{ needs.probe.outputs.failed }}"):
+            self.assertIn(key, report)
+        self.assertIn("gh issue comment", script)
+        self.assertIn("gh issue create", script)
+        self.assertIn("      failed: ${{ steps.summary.outputs.failed }}\n", probe)
+        # a pull request runs the install and the probe, not the suite the next FFmpeg is expected to fail
+        self.assertIn("        if: ${{ !inputs.force_failure && github.event_name != 'pull_request' }}\n", probe)
+        self.assertIn("        if: ${{ inputs.force_failure }}\n", probe)
+        summary = probe[probe.index("      - name: Summary"):]
+        self.assertIn("        if: always()\n", summary)
+        self.assertIn("^(FAIL|ERROR): ", summary)
+        self.assertIn('FFSKILL_TEST_SH_LIMIT: "300"', probe)
+        self.assertIn("python tests/run_parallel.py 2>&1 | tee suite.log", probe)
+        # the probe's own tree kill before its pipes are read stays (#659)
+        self.assertIn('["taskkill", "/F", "/T", "/PID"', (ROOT / ".github" / "scripts" / "ffmpeg_next_probe.py").read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "names the hung process by its argv[0], as Linux's ps shows it")
+    def test_a_killed_tool_reports_its_hung_ffmpegs_stderr_680(self):
+        """#680 (after #533, #704): a command past the harness limit has its ffmpeg killed first, so the
+        tool waiting on it fails with its own message, which carries ffmpeg's stderr tail; until then
+        that tail sat in the tool's pipe and went down with it. The group is killed after."""
+        import _fixtures
+        work = self.out("hung_680")
+        work.mkdir()
+        (work / "ffmpeg").symlink_to(sys.executable)
+        tool = work / "tool.py"
+        tool.write_text(
+            "import subprocess, sys\n"
+            "code = \"import sys, time; sys.stderr.write('the last line ffmpeg wrote\\\\n'); sys.stderr.flush(); time.sleep(120)\"\n"
+            "p = subprocess.run([sys.argv[1], '-c', code], capture_output=True, text=True)\n"
+            "sys.exit('ffmpeg failed (%d): %s' % (p.returncode, p.stderr.strip()))\n", encoding="utf-8")
+        started = time.time()
+        with unittest.mock.patch.object(_fixtures, "SH_LIMIT", 3):
+            with self.assertRaises(AssertionError) as raised:
+                _fixtures.sh(sys.executable, tool, work / "ffmpeg")
+        said = str(raised.exception)
+        self.assertLess(time.time() - started, _fixtures.FFMPEG_GRACE, said)
+        self.assertIn("still running after 3 s, killed:", said)
+        self.assertIn("was killed first", said)
+        self.assertIn("ffmpeg failed (-9): the last line ffmpeg wrote", said.split("STDERR:", 1)[1])
 
     def test_npm_package_omits_the_maintainer_diary(self):
         """docs/design-decisions.md: references/process-pitfalls.md stays out of the npm package.
@@ -6230,21 +6518,24 @@ sys.exit(fit.main())
         the seek point: the burned-in labels were half a slice early (8 s, 3x2: a tile showing
         0.667 s labelled 0.000). 1.x added the seek back, which an MPEG-TS's seek does not reset
         the same way (#411): the sheet now keeps the file's own timestamps counted from its start
-        (-copyts -start_at_zero) and stamps the plain pts; a sheet that starts at 0 (a clip with
-        only a handful of frames) does the same."""
+        (-copyts and a setpts to the file's start_time: -start_at_zero counted an MPEG-TS from its
+        picture's start, #766) and stamps the plain pts; a sheet that starts at 0 (a clip with only
+        a handful of frames) does the same, with no seek."""
         doc = json.loads(tool("look", self.src, "--tiles", "3x2", "--dry-run", "--json",
                               "-o", self.out("tc_sheet.png")).stdout)
         cmd = doc["commands"][0]
         seek = re.search(r"-ss (\d+\.\d+) ", cmd).group(1)
         self.assertGreater(float(seek), 0)
-        self.assertIn("-copyts -start_at_zero -ss", cmd)
+        self.assertIn("-copyts -ss", cmd)
+        self.assertIn("setpts=PTS-0.000000/TB,trim=start=", cmd)
         self.assertIn("pts\\:hms}", cmd)
         one = self.out("tc_one_frame.mp4")
         ffmpeg("-f", "lavfi", "-i", "testsrc2=size=64x64:rate=30", "-frames:v", "1", "-c:v", "libx264",
                "-preset", "veryfast", "-pix_fmt", "yuv420p", one)
         cmd = json.loads(tool("look", one, "--tiles", "2x2", "--dry-run", "--json",
                               "-o", self.out("tc_one.png")).stdout)["commands"][0]
-        self.assertIn("-ss 0.000000 ", cmd)
+        self.assertIn("-copyts -i ", cmd)
+        self.assertNotIn("-ss ", cmd)
         self.assertIn("pts\\:hms}", cmd)
 
     def test_boundary_sweep_p3_regressions(self):
@@ -13127,6 +13418,86 @@ class SharedCodeAudit465Tests(unittest.TestCase):
         self.assertEqual([p.name for p in outdir.iterdir() if p.name.endswith(".ffskill-lock")], [],
                          "a timed-out step left its output lock")
 
+    @unittest.skipIf(os.name == "nt", "no SIGTERM handler runs on Windows (A183)")
+    def test_a_stop_inside_a_lock_s_making_or_a_child_s_start_leaves_nothing(self):
+        """The test above failed once on a slow macOS runner: verify.py's 1 s limit sent the export
+        step its SIGTERM while export.py was making its output lock (after the lock's link, before
+        the with block began), and the handler's exit never reached the lock's removal. The same
+        window inside the lock's removal, and between a child's start and _watch(): the stop did not
+        know the child, which ran on and wrote (ffmpeg under run(), a sibling script and its lock under
+        run_tool(), verify.py's step). The child script below sends itself SIGTERM in each window."""
+        script = self.work / "window_child.py"
+        sibling = self.work / "window_sibling.py"
+        sibling.write_text(
+            "import sys\nsys.path.insert(0, sys.argv[1])\nimport _common\nfrom _common import runner\n"
+            "runner.install_signal_handlers()\n"
+            "_common.run(_common.ffmpeg_base() + ['-re', '-f', 'lavfi', '-i', 'testsrc=size=160x120:rate=25:d=20',"
+            " '-c:v', 'libx264', '-preset', 'ultrafast', sys.argv[2]])\n", encoding="utf-8")
+        script.write_text(textwrap.dedent("""
+            import os, signal, subprocess, sys, time
+            sys.path.insert(0, sys.argv[1])
+            import _common
+            from _common import runner
+            runner.install_signal_handlers()
+            where, out, sibling = sys.argv[2], sys.argv[3], sys.argv[4]
+            stop = lambda: os.kill(os.getpid(), signal.SIGTERM)
+            link, acquire, popen = os.link, runner._TakeoverSection.acquire, subprocess.Popen.__init__
+
+            def until(ready):  # the child has started writing: its output or its lock is there
+                deadline = time.monotonic() + 20
+                while not ready() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+
+            def started(self, args, *a, **k):
+                popen(self, args, *a, **k)
+                if where == "run" and list(args)[-1:] == [out]:  # the encode, not a capability check
+                    until(lambda: os.path.exists(out))
+                    stop()
+                if where == "run_tool" and list(args)[1:2] == [sibling]:
+                    until(lambda: os.path.exists(os.path.join(os.path.dirname(out), "." + os.path.basename(out) + ".ffskill-lock")))
+                    stop()
+                if where == "batch" and str(list(args)[1:2]).endswith("fit.py']"):  # batch.py's own handler
+                    with open(out + ".pid", "w") as f:
+                        f.write(str(self.pid))
+                    until(lambda: any(n.endswith(".ffskill-lock") for _d, _s, names in os.walk(out + ".d") for n in names))
+                    stop()
+            subprocess.Popen.__init__ = started
+            if where == "enter":
+                os.link = lambda src, dst: (link(src, dst), dst.endswith(".ffskill-lock") and stop())[0]
+            if where == "exit":
+                runner._TakeoverSection.acquire = lambda self, *a, **k: (stop(), acquire(self, *a, **k))[1]
+            if where == "run_tool":
+                runner.run_tool([sibling, sys.argv[1], out])
+            elif where == "batch":
+                import runpy
+                sys.argv = [os.path.join(sys.argv[1], "batch.py"), out + ".d/in", "--recipe", out + ".d/r.json", "--json"]
+                runpy.run_path(sys.argv[0], run_name="__main__")
+            else:
+                _common.run(_common.ffmpeg_base() + ["-re", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:d=" +
+                            ("20" if where == "run" else "0.2"), "-c:v", "libx264", "-preset", "ultrafast", out])
+            """), encoding="utf-8")
+        folder = self.work / "window_batch.mp4.d"
+        (folder / "in").mkdir(parents=True)
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:d=60", "-c:v", "libx264", "-preset", "ultrafast",
+               str(folder / "in" / "a.mp4"))
+        (folder / "r.json").write_text(json.dumps({"glob": "*.mp4", "output_dir": str(folder / "out"), "steps": [
+            ["fit.py", "{in}", "--aspect", "1:1", "--fit", "pad", "-o", "{out}"]]}), encoding="utf-8")
+        for where in ("enter", "exit", "run", "run_tool", "batch"):
+            with self.subTest(where):
+                out = self.work / f"window_{where}.mp4"
+                proc = subprocess.run([sys.executable, str(script), str(SCRIPTS), where, str(out), str(sibling)],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.assertEqual(proc.returncode, 143, proc.stderr[-800:])
+                if where == "batch":
+                    # the step was stopped (and waited for) before batch.py exited: it no longer runs
+                    pid = int((self.work / "window_batch.mp4.pid").read_text())
+                    with self.assertRaises(ProcessLookupError, msg="the step batch.py started runs on"):
+                        os.kill(pid, 0)
+                    continue
+                left = sorted(p.name for p in self.work.iterdir() if p.name.startswith((out.name, "." + out.name)))
+                self.assertEqual(left, [] if where != "exit" else [out.name],
+                                 "the lock is removed, and a stopped child's partial output with it")
+
     def test_an_unknown_colour_name_is_refused_before_ffmpeg(self):
         """A189: validate_color() took any word, so `grey` (ffmpeg says gray) failed inside ffmpeg
         as kind ffmpeg after a dry run that had completed."""
@@ -14309,11 +14680,20 @@ class StumbleLedgerTests(unittest.TestCase):
     def test_a_taught_stumble_is_answered_with_the_way_out(self):
         clip = str(ROOT / "demos" / "footage" / "veo_sea.mp4")
         with tempfile.TemporaryDirectory() as tmp:
+            # {room}: 20 s of a talk, a tone for 3 s in every 5, over a room whose hiss peaks near -30 dBFS
+            room = str(Path(tmp) / "room.mp4")
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=color=pink:amplitude=0.05:d=20:seed=7",
+                            "-f", "lavfi", "-i", "sine=f=300:d=20", "-f", "lavfi", "-i", "color=gray:s=160x120:d=20",
+                            "-filter_complex", "[1]volume='if(lt(mod(t,5),3),2.5,0)':eval=frame[t];[0][t]amix=inputs=2:normalize=0[a]",
+                            "-map", "2:v", "-map", "[a]", "-shortest", room], check=True)
             for row in self.rows():
                 if row["status"] == "open":
                     continue
                 with self.subTest(tool=row["tool"], argv=row["argv"]):
-                    argv = [clip if a == "{clip}" else a for a in row["argv"]]
+                    argv = [clip if a == "{clip}" else room if a == "{room}" else a for a in row["argv"]]
+                    if row["class"] == "default_misses":  # the call runs and removes nothing; its hint is the way out
+                        self.assert_the_hint_is_the_way_out(row, argv, tmp)
+                        continue
                     proc = subprocess.run([sys.executable, str(ROOT / "scripts" / f"{row['tool']}.py"), *argv, "-o", str(Path(tmp) / "out.mp4"), "--dry-run"],
                                           capture_output=True, text=True, timeout=120)
                     if row["status"] == "named":  # the guessed name is the option's now; a value or a file may still be wrong
@@ -14325,6 +14705,72 @@ class StumbleLedgerTests(unittest.TestCase):
                     answer = (proc.stdout + proc.stderr).rsplit("error:", 1)[-1]
                     for phrase in row["must_say"]:
                         self.assertIn(phrase, answer)
+
+    def assert_the_hint_is_the_way_out(self, row, argv, tmp):
+        """#684: the hint named the track's mean level + 6 dB. The mean is the speech, so on {room}
+        it said --threshold -9, and that call removed 18.8 of the 20 s. The hint now names the peak of
+        the quietest stretch + 3 dB, and the call it names removes the four pauses and keeps the talk."""
+        run = lambda *more: json.loads(subprocess.run([sys.executable, str(ROOT / "scripts" / f"{row['tool']}.py"), *argv, *more, "-o", str(Path(tmp) / "out.mp4"),
+                                                       "--dry-run", "--json"], capture_output=True, text=True, timeout=120, check=True).stdout)
+        first = run()
+        self.assertEqual(first["silences"], [])
+        self.assertEqual(list(first)[:2], ["status", "hint"])  # read first (a real run has `wrote` between them)
+        for phrase in row["must_say"]:
+            self.assertIn(phrase, first["hint"])
+        threshold = re.search(r"--threshold (-\d+)", first["hint"])[1]
+        second = run(f"--threshold={threshold}")
+        self.assertEqual(len(second["silences"]), 4, second["silences"])
+        self.assertTrue(5.5 < second["removed_seconds"] < 8.0, second["removed_seconds"])  # the four 2 s pauses less the margins
+
+    @unittest.skipIf(os.name == "nt", "the try: line is quoted for cmd.exe there, which shlex does not read")
+    def test_a_printed_try_line_passes_the_tools_own_usage_check(self):
+        """#676: `try:` is printed only when the tool's own parser takes the corrected line. Before, a
+        guess with no value was answered with an option that needs one (`caption.py --soft` as `--mode`,
+        `color.py --grade` as `--source-alpha-mode`), `--size 1920x1080` with `--width` (a number) and
+        `grid.py --columns 2` without the `--rows` it requires: each command, copied, was a usage error."""
+        clip = str(ROOT / "demos" / "footage" / "veo_sea.mp4")
+        printed = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            for row in self.rows():
+                if row["status"] != "taught":
+                    continue
+                argv = [clip if a == "{clip}" else a for a in row["argv"]]
+                proc = subprocess.run([sys.executable, str(ROOT / "scripts" / f"{row['tool']}.py"), *argv, "-o", str(Path(tmp) / "out.mp4"), "--dry-run"],
+                                      capture_output=True, text=True, encoding="utf-8", timeout=120)
+                line = next((l for l in (proc.stdout + proc.stderr).rsplit("error:", 1)[-1].splitlines() if l.startswith("try: ")), None)
+                if line is None:
+                    continue
+                printed += 1
+                with self.subTest(tool=row["tool"], argv=row["argv"]):
+                    again = subprocess.run([sys.executable, *shlex.split(line[len("try: "):])[1:]], capture_output=True, text=True, encoding="utf-8", timeout=120)
+                    self.assertNotEqual(again.returncode, 2, again.stderr[-300:])
+        # #764 narrowed which stumbles get a try: line (one option spelt like the flag, none for a help
+        # mention or another tool's flag), so few taught lines print one; each that does is checked above
+        self.assertGreaterEqual(printed, 1)
+
+    def test_speedramp_takes_one_span_as_speed_start_end(self):
+        """#676: `--speed 2 --start 3 --end 4` is the shape the probe table lists for one sped-up span.
+        It is the three --segment pieces it stands for, the same commands; --start/--end without
+        --speed, --speed beside --segment and a --speed that is not one factor are refused."""
+        clip = str(ROOT / "demos" / "footage" / "veo_sea.mp4")
+        dur = json.loads(subprocess.run([sys.executable, str(SCRIPTS / "probe.py"), clip, "--json"], capture_output=True, text=True, encoding="utf-8").stdout)["duration"]
+        run = lambda *argv: subprocess.run([sys.executable, str(SCRIPTS / "speedramp.py"), clip, *argv, "-o", "x.mp4", "--dry-run", "--json"],
+                                           capture_output=True, text=True, encoding="utf-8", timeout=120)
+        for span, pieces in ((("--speed", "2", "--start", "3", "--end", "4"), ("0-3:1", "3-4:2", f"4-{dur!r}:1")),
+                             (("--speed", "0.5", "--start", "2"), ("0-2:1", f"2-{dur!r}:0.5")),
+                             (("--speed", "2"), (f"0-{dur!r}:2",))):
+            with self.subTest(span=span):
+                one, many = run(*span), run(*[a for p in pieces for a in ("--segment", p)])
+                self.assertEqual(one.returncode, 0, one.stderr[-300:])
+                self.assertEqual(json.loads(one.stdout)["commands"], json.loads(many.stdout)["commands"])
+        for argv, says in ((("--segment", f"0-{dur!r}:1", "--start", "2"), "--start and --end are the span of --speed"),
+                           (("--segment", f"0-{dur!r}:1", "--speed", "2"), "one of the two"), ((), "one of the two"),
+                           (("--speed", "0:2"), "--segment START-END:FACTOR"), (("--speed", "nan"), "takes one FACTOR"),
+                           (("--speed", "50", "--start", "1", "--end", "2"), "FACTOR must be 0.05..20.0")):
+            with self.subTest(refused=argv):
+                proc = run(*argv)
+                self.assertEqual(proc.returncode, 1, proc.stderr[-300:])
+                self.assertIn(says, json.loads(proc.stdout)["error"]["message"])
 
     def test_a_shortened_shared_option_is_refused_and_a_tools_own_is_kept(self):
         """argparse takes a shortened option name. `freeze.py --time 3 --hold 1` ran with --timeout 3,
@@ -14633,7 +15079,7 @@ class StumbleLedgerTests(unittest.TestCase):
                    "language": {"caption"}, "silence_min": {"metadata"}, "seconds": {"cropdetect", "verify"}, "hold": {"freeze"},
                    "background": {"grid", "waveform"}, "fill_color": {"straighten"}, "scale_percent": {"overlay"}, "audio_from": {"grid"}}
     SAME_NAME_TWO_MEANINGS = {"at", "audio", "duration", "end", "fit", "gap", "limit", "list", "logo", "margin", "mode", "on_silent",
-                              "platform", "position", "preset", "scale", "segments", "stereo", "template", "zoom"}
+                              "pan", "platform", "position", "preset", "scale", "segments", "stereo", "template", "zoom"}
 
     def test_option_names_do_not_grow_apart(self):
         tools = {t["name"]: t["input_schema"]["properties"] for t in json.loads(sh(sys.executable, SCRIPTS / "_contract.py", "--json", "--static").stdout)["tools"]}
@@ -14656,6 +15102,145 @@ class StumbleLedgerTests(unittest.TestCase):
         # a flag the tool has, an abbreviation argparse accepts and a negative number are left alone
         proc = subprocess.run([sys.executable, str(ROOT / "scripts" / "silence.py"), "--thresh", "-30", "--min-silence=0.4"], capture_output=True, text=True)
         self.assertNotIn("is not an option", proc.stderr)
+
+
+class UsageRecordTests(unittest.TestCase):
+    """#689: FFMPEG_SKILL_USAGE_LOG turns on a local record of how the tools are used, one JSON line
+    per run holding names and codes only. Off by default, and a log it cannot write never fails a run."""
+
+    FIELDS = {"tool", "version", "status", "kind", "reason", "flags", "seconds", "ffmpeg_major"}
+
+    @classmethod
+    def setUpClass(cls):
+        require_ffmpeg_or_skip("ffmpeg", "ffprobe")
+        cls.work = Path(OUT) / "usage_record"
+        shutil.rmtree(cls.work, ignore_errors=True)
+        cls.work.mkdir(parents=True)
+        cls.src = cls.work / "clip.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=25", "-f", "lavfi", "-i", "sine=d=2", "-t", "2",
+               "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", cls.src)
+
+    def env(self, home, value=None):
+        env = {k: v for k, v in os.environ.items() if k not in ("FFMPEG_SKILL_USAGE_LOG", "FFMPEG_SKILL_ROOTS")}
+        env.update(HOME=str(home), USERPROFILE=str(home), XDG_STATE_HOME=str(home / "state"), LOCALAPPDATA=str(home / "local"))
+        if value is not None:
+            env["FFMPEG_SKILL_USAGE_LOG"] = str(value)
+        return env
+
+    def lines(self, log):
+        return [json.loads(line) for line in Path(log).read_text(encoding="utf-8").splitlines()]
+
+    def test_usage_record_is_off_unless_the_variable_turns_it_on(self):
+        home = self.work / "home_off"
+        shutil.rmtree(home, ignore_errors=True); home.mkdir()
+        for value in (None, "", "0"):
+            with self.subTest(value=value):
+                tool("probe", self.src, env=self.env(home, value))
+                tool("cut", self.src, "--start", "0", "--end", "1", "-o", home.parent / "off.mp4", "--overwrite", "--json",
+                     env=self.env(home, value), cwd=home)
+                self.assertEqual([p for p in home.rglob("*")], [], "a run with the record off wrote under the user's directories")
+        tool("probe", self.src, env=self.env(home, "1"))
+        log = home / ("local" if os.name == "nt" else "state") / "ffmpeg-skill" / "usage.jsonl"
+        self.assertEqual([p for p in home.rglob("*") if p.is_file()], [log])
+        [rec] = self.lines(log)
+        self.assertEqual(set(rec), self.FIELDS)
+        self.assertEqual((rec["tool"], rec["status"], rec["flags"], rec["version"]), ("probe", "completed", [], _contract.skill_version()))
+
+    def test_usage_record_holds_option_names_never_a_value_a_path_or_text(self):
+        home, log = self.work / "home_names", self.work / "names.jsonl"
+        shutil.rmtree(home, ignore_errors=True); home.mkdir(); log.unlink(missing_ok=True)
+        folder = self.work / "zq_private_folder"; folder.mkdir(exist_ok=True)
+        src = folder / "zq_private_name.mp4"; shutil.copy(self.src, src)
+        tool("cut", src, "--start=0.137", "--end", "1.379", "-o", folder / "zq_secret_out.mp4", "--tol", "0.5", "--json", env=self.env(home, log))
+        tool("graphics", "--template", "lower-third", "--name", "Zq Person Name", "--title=zq words typed",
+             "-o", folder / "zq_g.mp4", "--dry-run", "--json", "--", src, env=self.env(home, log))
+        text = log.read_text(encoding="utf-8")
+        for value in ("zq", "0.137", "1.379", "lower-third", "Person", str(self.work), "private"):
+            self.assertNotIn(value, text)
+        cut, graphics = self.lines(log)
+        for rec in (cut, graphics):
+            self.assertEqual(set(rec), self.FIELDS)
+            self.assertIsInstance(rec["seconds"], float)
+            self.assertEqual(rec["ffmpeg_major"], _common.runner.ffmpeg_version()[0])
+        # the spellings the tool defines, sorted; an abbreviation is recorded as the option it meant
+        self.assertEqual(cut["flags"], ["--end", "--json", "--start", "--tolerance", "-o"])
+        self.assertEqual(graphics["flags"], ["--dry-run", "--json", "--name", "--template", "--title", "-o"])
+        # doctor --usage counts it, and the document a user pastes holds no path
+        proc = sh(sys.executable, SCRIPTS / "_contract.py", "doctor", "--usage", env=self.env(home, log))
+        summary = json.loads(proc.stdout)
+        self.assertEqual((summary["records"], summary["runs"]), (2, {"cut": {"completed": 1}, "graphics": {"completed": 1}}))
+        self.assertEqual(summary["flags"]["cut --start"], 1)
+        self.assertNotIn(str(self.work), proc.stdout)
+        self.assertIn(str(log), proc.stderr)
+
+    def test_usage_record_of_a_failed_run_has_its_kind_and_reason(self):
+        home, log = self.work / "home_failed", self.work / "failed.jsonl"
+        shutil.rmtree(home, ignore_errors=True); home.mkdir(); log.unlink(missing_ok=True)
+        taken = self.work / "taken.mp4"; taken.write_bytes(b"theirs")
+        tool("cut", self.src, "--start", "0", "--end", "1", "-o", taken, "--json", check=False, env=self.env(home, log))
+        tool("cut", self.src, "--start", "zq_not_a_time", "--json", check=False, env=self.env(home, log))
+        tool("cut", self.src, "--zq-unknown", check=False, env=self.env(home, log))
+        exists, bad_time, usage = self.lines(log)
+        self.assertEqual((exists["status"], exists["kind"], exists["reason"]), ("failed", "input", "output_exists"))
+        self.assertEqual((bad_time["status"], bad_time["kind"]), ("failed", "input"))
+        self.assertEqual((usage["status"], usage["kind"], usage["reason"], usage["flags"]), ("failed", "usage", None, []))
+        self.assertNotIn("zq", log.read_text(encoding="utf-8"))
+        self.assertEqual(taken.read_bytes(), b"theirs")
+
+    def test_usage_record_that_cannot_be_written_never_fails_the_tool(self):
+        home = self.work / "home_unwritable"
+        shutil.rmtree(home, ignore_errors=True); home.mkdir()
+        blocker = self.work / "a_file"; blocker.write_text("x", encoding="utf-8")
+        before = self.src.read_bytes()
+        # the temp directory is always allowed, so it is one of this test's own, beside the roots
+        inside, tmp = self.work / "roots_in", self.work / "roots_tmp"
+        for d in (inside, tmp):
+            d.mkdir(exist_ok=True)
+        roots = dict(self.env(home, home / "outside.jsonl"), FFMPEG_SKILL_ROOTS=str(inside), TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp))
+        shutil.copy(self.src, inside / "clip.mp4")
+        proc = tool("probe", inside / "clip.mp4", env=roots)
+        self.assertIn("video", json.loads(proc.stdout))
+        self.assertIn("outside the directories FFMPEG_SKILL_ROOTS allows", proc.stderr)
+        # known before the run: a warning in the document; found only at exit (an OS error): the one `usage record:` line
+        for name, env, late in (("in a file", self.env(home, blocker / "log.jsonl"), True), ("relative", self.env(home, "usage.jsonl"), False),
+                                ("the input", self.env(home, self.src), False), ("a directory", self.env(home, self.work), False)):
+            with self.subTest(log=name):
+                proc = tool("cut", self.src, "--start", "0", "--end", "1", "-o", self.work / "w.mp4", "--overwrite", "--json", env=env)
+                doc = json.loads(proc.stdout)
+                self.assertEqual(doc["status"], "completed")
+                codes = [w["code"] for w in (doc.get("diagnostics") or {}).get("warnings", [])]
+                self.assertEqual("usage_record_refused" in codes, not late)
+                self.assertEqual("usage record: not appended" in proc.stderr, late)
+                self.assertNotIn("warning: no usage record", proc.stderr)
+        self.assertEqual(self.src.read_bytes(), before, "the log was appended to the input")
+        self.assertFalse((home / "outside.jsonl").exists())
+        self.assertFalse((Path.cwd() / "usage.jsonl").exists())
+
+    def test_usage_record_path_the_run_cannot_use_is_a_warning_in_the_document(self):
+        """A log path judged before the run (relative, or the -o output, existing or not) is a
+        usage_record_refused warning in --json diagnostics; no record is written and the exit code
+        is the run's own, success or failure."""
+        home = self.work / "home_refused"
+        shutil.rmtree(home, ignore_errors=True); home.mkdir()
+        out = self.work / "refused_out.mp4"
+        for name, value, why in (("relative", "usage.jsonl", "not_absolute"), ("the -o output", out, "named_on_command_line")):
+            for fails in (False, True):
+                with self.subTest(log=name, fails=fails):
+                    out.unlink(missing_ok=True)
+                    args = ["--start", "zq_not_a_time"] if fails else ["--start", "0", "--end", "1"]
+                    proc = tool("cut", self.src, *args, "-o", out, "--json", check=False, env=self.env(home, value), cwd=home)
+                    plain = tool("cut", self.src, *args, "-o", self.work / "refused_plain.mp4", "--overwrite", "--json",
+                                 check=False, env=self.env(home))
+                    self.assertEqual(proc.returncode, plain.returncode)
+                    doc = json.loads(proc.stdout)
+                    self.assertEqual(doc["status"], "failed" if fails else "completed")
+                    [warning] = [w for w in doc["diagnostics"]["warnings"] if w["code"] == "usage_record_refused"]
+                    self.assertEqual(warning["why"], why)
+                    self.assertIn("FFMPEG_SKILL_USAGE_LOG", warning["message"])
+                    self.assertNotIn("usage record:", proc.stderr)
+                    self.assertEqual([p for p in home.rglob("*")], [], "a refused log path wrote a record")
+                    if not fails:
+                        self.assertNotIn(b'"tool"', out.read_bytes()[-400:], "the record was appended to the output")
 
 
 class TestOutIsolationTests(unittest.TestCase):

@@ -9,6 +9,10 @@ be checked against the tree, not against this note.
 Three earlier review rounds (2026-09-12) re-reported several of these; that is why the file
 exists. When a decision changes, edit the entry in the same PR.
 
+The decisions after this file's last section are files in
+[design-decisions.d/](design-decisions.d/), one each; a new decision is added there, never here
+(its README says how). Read both: `grep -rn WORD docs/design-decisions.md docs/design-decisions.d/`.
+
 <!-- contents:start -->
 **By topic:**
 
@@ -149,6 +153,8 @@ exists. When a decision changes, edit the entry in the same PR.
 - [After 4.18.0 — FLV is refused for B-frame video, and NUT, FLV and MPEG-TS lengths are read from packets (#762)](#after-4180--flv-is-refused-for-b-frame-video-and-nut-flv-and-mpeg-ts-lengths-are-read-from-packets-762)
 - [After 4.19.0 — the items of #696 closed here](#after-4190--the-items-of-696-closed-here)
 - [After 4.17.0 — when a word is said: scenes.py --find (#692)](#after-4170--when-a-word-is-said-scenespy---find-692)
+
+**After these:** one file per decision in [design-decisions.d/](design-decisions.d/), named by the date it was added.
 <!-- contents:end -->
 
 ## Time limits
@@ -4425,7 +4431,7 @@ Tests: `SmartCutTests` in `tests/test_cut_copy.py`.
   `filter_missing` and `details: {name}`, what the failed run already carried, so a caller keyed
   on those sees the same refusal earlier; `--codec av1`/`prores` keep their own `missing_tool`
   refusal, which is decided before a command exists. Left out on purpose: a `*_videotoolbox`
-  encoder (`--hw` has its own platform check and CPU retry), `copy`, a lavfi input and a
+  or `*_nvenc` encoder (`--hw` has its own platform check and CPU retry), `copy`, a lavfi input and a
   `-filter_complex_script`, every `run_analysis()` measurement (`loudness.measure()`'s loudnorm
   pass among them, which still fails in ffmpeg on a build without the filter; several callers take a failed
   reading as "no reading": cropdetect's windows, `probe.py --analyze`; the others now carry the
@@ -5169,7 +5175,12 @@ on 3.8.5 (A50 and A52 are fixed in their own change). Each was reproduced on FFm
   each timed-out step's partial output and output lock in `--out`. A SIGTERM or Ctrl-C to
   `verify.py` itself stops the step it is running the same way (`stop_children()`); through the
   review of #530 the step was not tracked and ran on, writing, after `verify.py` had exited.
-  **On Windows** no SIGTERM handler can run (`terminate()` is TerminateProcess on the tool's own
+  A signal that arrives while the tool makes or removes an output lock, or between a child's start
+  and the moment it is tracked, is handled when that step ends (`runner._signals_held()`), and the
+  handler removes every lock the process holds itself: through 4.26.0 one inside the lock's
+  creation came out of `__enter__`, so no `__exit__` ran and the lock stayed (a macOS CI run of the
+  test below, whose 1 s limit reached `export.py` as it made its lock), and a child started but not
+  yet tracked was not stopped and wrote on. **On Windows** no SIGTERM handler can run (`terminate()` is TerminateProcess on the tool's own
   Python), so the tool and every process it started, its ffmpeg included, are killed at once with
   `%SystemRoot%\System32\taskkill.exe /T /F` (`terminate_tree()`), and the call returns once
   taskkill has. Nothing of the tool's own cleanup runs: its output lock stays, naming a process
@@ -5178,7 +5189,8 @@ on 3.8.5 (A50 and A52 are fixed in their own change). Each was reproduced on FFm
   unless `--overwrite` is given. Without taskkill, or when it fails or takes more than 30 s, only
   the tool is killed and its ffmpeg can run on. This branch runs on the Windows CI job only; here
   the choice of branch is tested with the kill call replaced. Code: `_common.runner._stop_child()`,
-  `terminate_tree()`. Tests: `test_a_child_past_its_ceiling_is_stopped_and_cleans_up`,
+  `terminate_tree()`, `_signals_held()`. Tests: `test_a_child_past_its_ceiling_is_stopped_and_cleans_up`,
+  `test_a_stop_inside_a_lock_s_making_or_a_child_s_start_leaves_nothing`,
   `test_a_sigterm_to_verify_stops_its_running_step`,
   `test_stopping_a_tool_picks_the_tree_kill_on_windows_only`,
   `test_on_windows_a_stopped_tool_takes_its_ffmpeg_with_it`.
@@ -7822,11 +7834,9 @@ back), on FFmpeg 6.1.1 with a 3 s 320x240 30 fps libx264/AAC source.
   sheet, the review page's stills and the analysis decodes (`probe.seek_args`: cropdetect's
   windows, its motion centre, fit's crop check, `scenes.py --shots`) take the 10 s margin on
   those demuxers only, so their MP4 commands are
-  unchanged. A GOP longer than 10 s still decodes nothing before its next keyframe. Seen and not
-  changed: on a TS whose sound starts 21 ms before its picture, FFmpeg counts a video-only decode
-  from the picture's start, so `look.py --at T` shows the frame one later than the one
-  `cut.py --start T` starts on, at 25 fps; that difference was there before this change, and
-  pinning look to the file's start is its own question. Tests: `TimestampSeekTests` (`.ts`, `.m2ts`, `.mts`,
+  unchanged. A GOP longer than 10 s still decodes nothing before its next keyframe. Where the
+  decode of the picture alone counts from (the file's start, as a cut does) is #766, below.
+  Tests: `TimestampSeekTests` (`.ts`, `.m2ts`, `.mts`,
   `.mpg` and an MP4 control, one keyframe: look's frame against the decoded one, compare, sheet,
   the cut's first frame).
 ## After 4.17.0 — when a word is said: scenes.py --find (#692)

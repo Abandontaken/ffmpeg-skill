@@ -6,6 +6,51 @@
 
 (nothing yet)
 
+## 4.38.1
+
+_Automated release: version and notes generated from pull requests merged since 4.38.0._
+
+### Fixed
+
+- `check.py --content`'s `black`, `frozen` and `silence` rows say where: up to five spans on the file's clock (`38% black: 0.00-1.50s, 3.00-3.80s`), as the `dropouts` and `flashes` rows already did, so the fix's `look.py --at` has a time to go to.
+- fix(check): --content's black, frozen and silence rows say where (#845)
+
+## 4.38.0
+
+_Automated release: version and notes generated from pull requests merged since 4.37.3._
+
+### Changed
+
+- Python 3.10 is deprecated (#838): it keeps working through 4.x, `contract --json`'s `deprecated` lists it with `removed_in: 5.0.0`, and `doctor` and the `npx` installer print one warning line naming Python 3.11+.
+- feat(doctor): Python 3.10 is deprecated for 5.0 (#839)
+
+## 4.37.3
+
+_Automated release: version and notes generated from pull requests merged since 4.37.2._
+
+### Fixed
+
+- Selecting channel 0 with a gain envelope no longer reports a false level mismatch against the full input mix.
+- fix(audio): skip the whole-track gain check when channel zero is selected (#832)
+
+## 4.37.2
+
+_Automated release: version and notes generated from pull requests merged since 4.37.1._
+
+### Fixed
+
+- A first-try round on the options of 4.32.0 to 4.37.0 (12 requests an agent wrote blind from each tool's one line): `loudness.py`'s line now says it can only measure (loudness, the level per octave band, the stereo width) and `audio.py`'s says EQ, pan and level automation, so an agent asked for the level per band or the stereo width reaches for `loudness.py` and not `probe.py`. `loudness.py --duration 30` is answered with `--end` (a window end), `fit.py --track FILE` with `--crop-path` and `audio.py --level-automation` with `--gain-point`, where the answers named a tool that takes `--duration`, an audio track's `--audio-stream`, and nothing. Help strings only: no option was added, renamed or accepted under a new name.
+- fix(help): the words a first-try round showed an agent reaches for (4.32.0 to 4.37.0 options) (#833)
+
+## 4.37.1
+
+_Automated release: version and notes generated from pull requests merged since 4.37.0._
+
+### Fixed
+
+- `loudness.py --measure-only --bands` with an `--end` past the end of the sound measured nothing (`--end 100000`: every band null) or failed in ffmpeg (`--end 1000000000`), because the measuring blocks were sized from the requested end. The window now ends with the sound, as `--end 1000` already did, and a `--start` at or after the end says so in `notes` instead of "the window is shorter than one block" (#805).
+- fix(loudness): a --bands window that reaches past the sound ends with it (#831)
+
 ## 4.37.0
 
 _Automated release: version and notes generated from pull requests merged since 4.36.0._

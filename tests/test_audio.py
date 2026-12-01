@@ -1093,6 +1093,25 @@ class AudioTests(MediaFixtures):
                           "--dry-run", "--json", expect_fail=True)
             self.assertEqual(json.loads(proc.stdout)["error"]["reason"], "gain_envelope_conflict")
 
+    def test_selected_channel_is_not_measured_against_the_whole_track(self):
+        from audio import GAIN_TOLERANCE_DB, window_rms
+
+        with tempfile.TemporaryDirectory(dir=OUT) as tmp:
+            src = Path(tmp) / "stereo.wav"
+            sh("ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+               "aevalsrc=0.4*sin(2*PI*440*t)|0.04*sin(2*PI*440*t):s=48000:d=1", src)
+            mix_db = window_rms(str(src), 0.4, 0.2, 0)
+            self.assertIsNotNone(mix_db)
+            for channel in (0, 1):
+                with self.subTest(channel=channel):
+                    _, result = self._gain_run(tmp, src, f"ch{channel}.wav", "--channel", str(channel), "--gain-point", "0=0")
+                    channel_db = window_rms(str(Path(tmp) / f"ch{channel}.wav"), 0.4, 0.2, 0)
+                    self.assertIsNotNone(channel_db)
+                    self.assertGreater(abs(channel_db - mix_db), GAIN_TOLERANCE_DB)
+                    self.assertFalse(result["gain_envelope"]["measured"])
+                    self.assertNotIn("gain_envelope", [step["step"] for step in result["verification"]])
+                    self.assertTrue(result["verified"], result["verification"])
+
     def test_an_envelope_beside_an_eq_or_a_pan_is_not_held_to_the_written_level(self):
         """#808 with #804 and #809: the envelope's check compares the written level with the envelope's gain, which an EQ or a
         pan changes too (a pan of 0 is -3 dB on a mono source), so beside either the level is not held to the envelope."""
@@ -2542,6 +2561,32 @@ class BandLevelTests(unittest.TestCase):
         first = doc["bands"]["levels"][0]
         self.assertEqual(set(first), {"centre_hz", "low_hz", "high_hz", "level_db"})
         self.assertAlmostEqual(first["high_hz"] / first["low_hz"], 2 ** (1 / 3), places=2, msg="the edges are the band's own, a third of an octave apart")
+
+    def test_a_window_that_reaches_past_the_sound_reads_as_one_that_ends_with_it(self):
+        """#805: --end beyond the sound's end is the sound's end, whatever its size. The blocks were sized from the
+        requested end, so --end 100000 made one block longer than the sound (every band null) and --end 1000000000
+        made ffmpeg fail. Measured for real: a dry run measures nothing, so the edge-value guard cannot see this."""
+        src = self.sine("past_end.wav", 1000, seconds=4)
+        whole = self.measure(src, "--bands", "octave")
+        self.assertAlmostEqual(whole["bands"]["window"]["end"], 4.0, delta=0.1, msg="the fixture: the window is the whole 4 s sound")
+        base = self.levels(whole)
+        self.assertIsNotNone(base[1000.0], "the fixture: the 1 kHz band is measured")
+        for end in ("4", "4.5", "100", "100000", "1000000000"):
+            with self.subTest(end=end):
+                doc = self.measure(src, "--bands", "octave", "--end", end)
+                self.assertEqual(doc["bands"]["window"], whole["bands"]["window"])
+                self.assertEqual(self.levels(doc), base)
+                self.assertEqual(doc["bands"]["notes"], [])
+
+    def test_a_start_at_or_after_the_end_of_the_sound_is_not_measured_and_says_so(self):
+        """#805: a window that starts where the sound ends holds nothing: every level is null with the reason, never a number."""
+        src = self.sine("empty_window.wav", 1000, seconds=4)
+        for start in ("4", "100000", "1000000000"):
+            with self.subTest(start=start):
+                doc = self.measure(src, "--bands", "octave", "--stereo-width", "--start", start)
+                self.assertEqual({v for v in self.levels(doc).values()}, {None})
+                self.assertTrue(any("starts at or after the end of the sound" in n for n in doc["bands"]["notes"]), doc["bands"]["notes"])
+                self.assertIn("starts at or after the end of the sound", doc["stereo_width"]["note"])
 
     def test_the_octave_grid_and_bands_above_nyquist(self):
         source = self.make("sine1k_44.wav", "aevalsrc=0.1*sin(2*PI*1000*t):d=5:s=44100:c=stereo")

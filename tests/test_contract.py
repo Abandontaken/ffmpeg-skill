@@ -119,6 +119,81 @@ def require_ffmpeg_or_skip(*binaries):
     raise unittest.SkipTest(msg)
 
 
+class CorpusCoverageTests(unittest.TestCase):
+    def test_expect_needs_a_cached_sample_and_reports_partial_coverage(self):
+        import corpus
+        entries = [{"id": "one", "file": "one.mov", "expect": {"video.width": 64}},
+                   {"id": "two", "file": "two.mov", "expect": {}}]
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(corpus, "DEST", Path(tmp)), \
+                unittest.mock.patch.object(corpus, "MANIFEST", entries), \
+                unittest.mock.patch.object(sys, "argv", ["corpus.py", "--expect", "--quick"]), \
+                unittest.mock.patch.object(corpus, "probe", return_value={"video": {"width": 64}}) as probe:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertNotEqual(corpus.main(), 0)
+            probe.assert_not_called()
+            (Path(tmp) / "one.mov").touch()
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(corpus.main(), 0)
+            self.assertIn("missing: two", output.getvalue())
+            probe.assert_called_once_with(Path(tmp) / "one.mov")
+            probe.return_value = {"video": {"width": 32}}
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(corpus.main(), 1)
+            self.assertIn("video.width: expected 64, got 32", output.getvalue())
+
+    def test_explicit_subset_requires_every_named_sample(self):
+        import corpus
+        entries = [{"id": "one", "file": "one.mov"}, {"id": "two", "file": "two.mov"}]
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(corpus, "DEST", Path(tmp)), \
+                unittest.mock.patch.object(corpus, "MANIFEST", entries), \
+                unittest.mock.patch.object(corpus, "probe", return_value={"video": {"width": 64}}), \
+                unittest.mock.patch.object(sys, "argv", ["corpus.py", "--expect", "--only", "one,two"]):
+            (Path(tmp) / "one.mov").touch()
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(corpus.main(), 1)
+            self.assertIn("missing: two", output.getvalue())
+            (Path(tmp) / "two.mov").touch()
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(corpus.main(), 0)
+
+    def test_reference_refuses_missing_or_same_size_corrupt_file_before_verification(self):
+        import corpus
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(corpus, "ROOT", Path(tmp)), \
+                unittest.mock.patch.object(sys, "argv", ["corpus.py", "--reference", "--expect", "--verify", "--quick"]), \
+                unittest.mock.patch.object(corpus.subprocess, "run") as run:
+            clip = Path(tmp) / "demos" / "footage" / corpus.REFERENCE["file"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(corpus.main(), 1)
+            clip.parent.mkdir(parents=True)
+            clip.write_bytes(bytes(corpus.REFERENCE["bytes"]))
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(corpus.main(), 1)
+            self.assertIn("SHA-256 mismatch", output.getvalue())
+            run.assert_not_called()
+
+    def test_invalid_subset_is_refused_before_fetch(self):
+        import corpus
+        for ids in ("gopro_hero,typo", "", "gopro_hero,"):
+            with self.subTest(ids=ids), unittest.mock.patch.object(corpus, "fetch") as fetch, \
+                    unittest.mock.patch.object(sys, "argv", ["corpus.py", "--fetch", "--only", ids]), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    corpus.main()
+                self.assertEqual(error.exception.code, 2)
+                fetch.assert_not_called()
+
+    def test_expect_refuses_unreadable_sample_with_no_expected_fields(self):
+        import corpus
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(corpus, "DEST", Path(tmp)), \
+                unittest.mock.patch.object(sys, "argv", ["corpus.py", "--expect", "--only", "android_screen"]):
+            sample = next(e for e in corpus.MANIFEST if e["id"] == "android_screen")
+            (Path(tmp) / sample["file"]).write_bytes(b"not a video")
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertNotEqual(corpus.main(), 0)
+            self.assertIn("android_screen", output.getvalue())
+            self.assertIn("FAIL", output.getvalue())
+
+
 class ProbeInputPreservationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -246,6 +321,28 @@ class ContractTests(unittest.TestCase):
             self.assertEqual(counts, {real_count},
                               f"{path.relative_to(ROOT)}: states tool count(s) {sorted(counts)}, "
                               f"but scripts/ actually has {real_count} public tools -- update the stale wording")
+
+    def test_current_host_descriptions_and_roadmap_tool_counts(self):
+        count = sum("alias_of" not in tool for tool in self.contract["tools"])
+        # Descriptions may omit the number. Check every claim they do make, including
+        # the Codex interface description shown after installation (#850).
+        claims = re.compile(r"\b(\d+)(?:-|\s+(?:(?:typed|public|FFmpeg)\s+)*)tools?\b", re.I)
+        for name in (".claude-plugin/plugin.json", ".cursor-plugin/plugin.json",
+                     ".codex-plugin/plugin.json", "gemini-extension.json",
+                     ".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json"):
+            manifest = json.loads((ROOT / name).read_text(encoding="utf-8"))
+            descriptions = [manifest, manifest.get("interface", {}), *manifest.get("plugins", [])]
+            for obj in descriptions:
+                for key in ("description", "shortDescription", "longDescription"):
+                    for declared in claims.findall(obj.get(key, "")):
+                        self.assertEqual(int(declared), count, f"{name}: {key}")
+
+        roadmap = (ROOT / "docs/roadmap.md").read_text(encoding="utf-8")
+        # The earlier release-by-release history correctly describes older tool counts.
+        _, heading, guidance = roadmap.partition("\n## Not planned\n")
+        self.assertTrue(heading)
+        for declared in claims.findall(guidance):
+            self.assertEqual(int(declared), count, "docs/roadmap.md: Not planned")
 
     @staticmethod
     def _og():
@@ -2642,8 +2739,8 @@ sys.exit(fit.main())
         # 2026-11-22 (#420, the owner's request): +500 each for audio.py's three --track options (about 505 bytes
         # in the listing; the full profile had 50 bytes of room, the default 250)
         profiles = (
-            ({}, 12, 81_000),  # +300 for the words a first-try round put in audio.py's and loudness.py's one-line descriptions and in the help of --end, --crop-path, --gain-envelope and --gain-point (80927 measured), +1100 for audio.py --gain-envelope, --gain-point, --gain-interpolation and --gain-envelope-target (#808, 79207 measured), +100 for #804 and #809 together (79516 measured), +700 for audio.py --eq, --eq-file and --eq-max-gain (#804, 78856 measured), +600 for audio.py --pan, --pan-law, --music-pan and --effects-pan (#809, 78758 measured), +400 for fit.py --crop-path and --crop-path-interp (#803, 77153 measured), +100 for #805 and #806 together (77707 measured), +600 for loudness.py --bands, --stereo-width, --per-channel, --start and --end (#805, 77394 measured), +300 for audio.py --limit-mode (#806, 77075 measured), +200 for render.py --staged (#357, 76750 measured), +500 for render.py --preview, cut.py --audition and --audition-seconds (#581 part 2, 76569 measured), +150 for check.py --expect-audio-changed (#442), +650 for cut.py --words and its five options (#449), +200 for check.py --expect-removed (#442, 162 bytes), +500 for fit.py --zoom and its three options (#647, 74913 measured), +300 for silence.py --audition and --audition-seconds (#581, 75214 measured), +300 for render.py --compare-project (#442 phase 4), +200 for fit.py --rect (#683, 75745 measured), +200 for check.py --change-grid (#442, 75926 measured), +100 for caption.py's cue ended with the picture (#776, 76016 measured)
-            ({"FFMPEG_SKILL_MCP_FULL": "1"}, 41, 199_900),  # +300 for the same first-try words (199717 measured), +1200 for audio.py --gain-envelope and its three options (#808, 197997 measured), +800 for audio.py --eq, --eq-file and --eq-max-gain (#804, 197646 measured), +700 for audio.py --pan, --pan-law, --music-pan and --effects-pan (#809, 197548 measured), +400 for fit.py --crop-path and --crop-path-interp (#803, 195943 measured), +600 for loudness.py --bands and its four options (#805, 196184 measured), +300 for audio.py --limit-mode (#806, 195865 measured), +400 for speedramp.py --speed, --start and --end (#676, 195184 measured), +300 for scenes.py --find, --words and --nth (#692, 195092 measured), +100 for join.py --transition none by default (#681, 194826 measured), +100 for render.py --staged (#357, 194781 measured), +200 for render.py --preview and cut.py --audition (#581 part 2, 194600 measured), +500 more for color.py --source-alpha-mode (#453), +200 for check.py --expect-removed (#442), +400 for fit.py --zoom (#647, 196549 measured), +300 for silence.py --audition (#581, 196850 measured), +300 for render.py --compare-project (#442 phase 4); 41 tools, crop an alias not listed (#683, 194151 measured), +100 for main at 4.20.2 (194215 measured), +100 for check.py --change-grid (#442, 194412 measured)
+            ({}, 12, 81_300),  # +300 for audio.py --music-start and --effects-start (#816, 81291 measured on 4.39.2); +300 for the words a first-try round put in audio.py's and loudness.py's one-line descriptions and in the help of --end, --crop-path, --gain-envelope and --gain-point (80927 measured), +1100 for audio.py --gain-envelope, --gain-point, --gain-interpolation and --gain-envelope-target (#808, 79207 measured), +100 for #804 and #809 together (79516 measured), +700 for audio.py --eq, --eq-file and --eq-max-gain (#804, 78856 measured), +600 for audio.py --pan, --pan-law, --music-pan and --effects-pan (#809, 78758 measured), +400 for fit.py --crop-path and --crop-path-interp (#803, 77153 measured), +100 for #805 and #806 together (77707 measured), +600 for loudness.py --bands, --stereo-width, --per-channel, --start and --end (#805, 77394 measured), +300 for audio.py --limit-mode (#806, 77075 measured), +200 for render.py --staged (#357, 76750 measured), +500 for render.py --preview, cut.py --audition and --audition-seconds (#581 part 2, 76569 measured), +150 for check.py --expect-audio-changed (#442), +650 for cut.py --words and its five options (#449), +200 for check.py --expect-removed (#442, 162 bytes), +500 for fit.py --zoom and its three options (#647, 74913 measured), +300 for silence.py --audition and --audition-seconds (#581, 75214 measured), +300 for render.py --compare-project (#442 phase 4), +200 for fit.py --rect (#683, 75745 measured), +200 for check.py --change-grid (#442, 75926 measured), +100 for caption.py's cue ended with the picture (#776, 76016 measured)
+            ({"FFMPEG_SKILL_MCP_FULL": "1"}, 41, 200_100),  # +200 for audio.py --music-start and --effects-start (#816, 200085 measured on 4.39.2); +300 for the same first-try words (199717 measured), +1200 for audio.py --gain-envelope and its three options (#808, 197997 measured), +800 for audio.py --eq, --eq-file and --eq-max-gain (#804, 197646 measured), +700 for audio.py --pan, --pan-law, --music-pan and --effects-pan (#809, 197548 measured), +400 for fit.py --crop-path and --crop-path-interp (#803, 195943 measured), +600 for loudness.py --bands and its four options (#805, 196184 measured), +300 for audio.py --limit-mode (#806, 195865 measured), +400 for speedramp.py --speed, --start and --end (#676, 195184 measured), +300 for scenes.py --find, --words and --nth (#692, 195092 measured), +100 for join.py --transition none by default (#681, 194826 measured), +100 for render.py --staged (#357, 194781 measured), +200 for render.py --preview and cut.py --audition (#581 part 2, 194600 measured), +500 more for color.py --source-alpha-mode (#453), +200 for check.py --expect-removed (#442), +400 for fit.py --zoom (#647, 196549 measured), +300 for silence.py --audition (#581, 196850 measured), +300 for render.py --compare-project (#442 phase 4); 41 tools, crop an alias not listed (#683, 194151 measured), +100 for main at 4.20.2 (194215 measured), +100 for check.py --change-grid (#442, 194412 measured)
             ({"FFMPEG_SKILL_MCP_TOOLS": "probe,cut,fit,export,check"}, 5, 27_400),  # +400 for fit.py --crop-path and --crop-path-interp (#803, 27326 measured), +300 for cut.py --audition and --audition-seconds (#581 part 2, 26943 measured), +600 for the same and check.py --expect-audio-changed (#442, #449), +200 for --expect-removed (#442), +500 for fit.py --zoom (#647, 26194 measured), +200 for fit.py --rect (#683, 26404 measured), +100 for check.py --change-grid (#442, 26616 measured)
         )
         for env, count, limit in profiles:

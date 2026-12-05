@@ -6,6 +6,64 @@
 
 (nothing yet)
 
+## 4.40.6
+
+_Automated release: version and notes generated from pull requests merged since 4.40.5._
+
+### Added
+
+- `render.py project.json --export-timeline edit.xml` writes Final Cut Pro 7 XML (XMEML) for Premiere Pro and DaVinci Resolve (#849).
+- feat(render): --export-timeline edit.xml writes Final Cut Pro 7 XML (XMEML) for Premiere Pro (#849) (#865)
+
+## 4.40.5
+
+_Automated release: version and notes generated from pull requests merged since 4.40.4._
+
+### Fixed
+
+- A time written as `mm:ss`, `hh:mm:ss` or `hh:mm:ss:ff` is refused, `kind: input`, when a field is not a plain number or its minutes or seconds are 60 or more. Before, `--start 1:-30` cut from 30 s, `1:90` was read as 150 s and `0:1e1` as 10 s. In a `caption.py --text` cue file such a time stops the run instead of the line being auto-timed. A time in seconds and the hours (or the minutes of `mm:ss`) are read as before, and an `.srt` file's own times are read as FFmpeg reads them (#846, by divya0795).
+- fix: a composite time's fields are plain numbers, and minutes and seconds stay under 60 (#866)
+
+## 4.40.4
+
+_Automated release: version and notes generated from pull requests merged since 4.40.3._
+
+- ci: run CodeQL on a PR only when shipped code changes (#869)
+
+## 4.40.3
+
+_Automated release: version and notes generated from pull requests merged since 4.40.2._
+
+### Fixed
+
+- `--fps` takes a rational such as `30000/1001` as well as a number, in every tool that has the option, and the rate is written exactly. Before, `--fps 29.97002997` was written as `29.97`, which reads back as `2997/100`: a `background.py` canvas, or a clip conformed by `fit`, `grid`, `insert` or any tool's constant-rate output, was off an NTSC programme's time grid (#840; first reported and fixed for `background.py` by dgtlchika in #843).
+- fix: --fps takes a rational and every tool writes the rate exactly (#867)
+
+## 4.40.2
+
+_Automated release: version and notes generated from pull requests merged since 4.40.1._
+
+### Fixed
+
+- `audio.py`: `--track-name` / `--track-lang` without `--track` now label the input's own sound (track 0) through the track write path, instead of being refused as a switch that is off; a one-track delivery can carry its name and language without a dummy `--track`. Refusals that remain beside the labels alone (a flag that rebuilds the sound, a container that holds one stream) name the label flags rather than `--track` (#807).
+
+### Changed
+
+- Track provider upload-guidance sources and review dates per destination and field in repository metadata. The maintainer report flags stale or unknown evidence without changing media checks or delivery presets.
+- Report documentation bytes separately for maintained guides, translations, generated copies, and history. The English and Japanese READMEs keep their quick starts and link to the full execution and MCP diagrams.
+- audio.py: --track-name / --track-lang without --track label the input's own sound (#829)
+- docs: pilot documentation size reporting (#859)
+- docs: track source and review date for upload guidance (#864)
+
+## 4.40.1
+
+_Automated release: version and notes generated from pull requests merged since 4.40.0._
+
+### Added
+
+- `setup --preview` lists detected skill destinations and the FFmpeg install action without installing anything or running doctor (#854).
+- feat(installer): preview setup without installing (#863)
+
 ## 4.40.0
 
 _Automated release: version and notes generated from pull requests merged since 4.39.3._

@@ -209,31 +209,7 @@ More requests and the commands behind them: [examples/README.md](examples/README
 
 ## How it works
 
-```mermaid
-flowchart TD
-    U[User request] --> A[AI agent<br/>Claude Code · Cursor · Codex]
-    A -->|reads| S[SKILL.md<br/>workflow, request → tool map, report format]
-    A -->|runs| T[Structured tool<br/>scripts/&lt;name&gt;.py, typed argparse flags]
-    T --> C[Contract<br/>input schema · role · capabilities · verification policy]
-    C --> D[Capability detection<br/>doctor: available / missing / unknown]
-    D --> F[FFmpeg execution<br/>no shell, stream copy when possible]
-    F --> V[Verification<br/>probe · check · look.py contact sheet]
-    V --> R[Structured result<br/>--json: status, output, commands, probe]
-    R --> A
-```
-
-Over MCP the same tools are reached through a transport that holds no tool table of its own:
-
-```mermaid
-flowchart LR
-    M[MCP client<br/>Claude Desktop · Cursor · any client] --> P[mcp/server.py<br/>stdio JSON-RPC]
-    P -->|tools/list| C[Contract-derived ToolSpecs<br/>names · order · inputSchema]
-    P -->|tools/call| T[scripts/&lt;name&gt;.py]
-    C -.derived from.-> K[scripts/_contract.py]
-    T -.described by.-> K
-```
-
-Names, order and `inputSchema` in `tools/list` are translated from each tool's argparse parser at start-up, so a new flag or a new script appears in MCP with no edit to `mcp/`. A test copies the skill, adds, removes and edits a script, and reads `tools/list` again to prove it.
+The agent reads `SKILL.md`, runs a typed FFmpeg tool and checks its structured result. The MCP adapter exposes the same tools from their contract, without its own tool table. See the [execution and MCP diagrams](references/architecture.md).
 
 ## Design principles
 
@@ -320,7 +296,7 @@ These are the rules the skill file gives the agent and the code enforces.
 
 | Tool | What it does |
 |---|---|
-| `render.py` | Render a whole edit from a declarative `project.json` (clips, transitions, captions, overlays including the social sticker/hook/meme graphics and a picture-in-picture or chroma-keyed `video` layer sized for the final frame, music and stem levels, loudness, export, chapter markers, check); `--init`, `--dry-run`, `--stop-after`, `--cache DIR`/`--from STAGE` (reuse the stages that did not change); the captions block takes the fit-size policy (`fit_size`, `min_size`, `fit_size_scope`) and the run reports the caption stage's counts as `caption`; `--template NAME INPUT` renders a shipped delivery template (`--template all` writes the whole social pack plus its table); `--export-timeline edit.fcpxml\|.edl\|.otio` (2.1) writes the cut as an editor timeline for Final Cut, DaVinci Resolve or Premiere instead of rendering it — clips, speed, dissolves, the music bed and chapter markers carry over, and `not_exported` names what stays behind; `--compare-project OLD.json` checks the render against the previous one with the change scope read from the two projects (a cue, a layer, a trim at either end, a whole-file setting) and refuses an edit no span states; one uncut clip with only fit, captions and loudness before a platform export (a `--template` with `--cues` and no logo or title) is encoded once, and `render_path` says `fused` or `staged` and `render_path_reason` why (`--staged` keeps one file per stage) |
+| `render.py` | Render a whole edit from a declarative `project.json` (clips, transitions, captions, overlays including the social sticker/hook/meme graphics and a picture-in-picture or chroma-keyed `video` layer sized for the final frame, music and stem levels, loudness, export, chapter markers, check); `--init`, `--dry-run`, `--stop-after`, `--cache DIR`/`--from STAGE` (reuse the stages that did not change); the captions block takes the fit-size policy (`fit_size`, `min_size`, `fit_size_scope`) and the run reports the caption stage's counts as `caption`; `--template NAME INPUT` renders a shipped delivery template (`--template all` writes the whole social pack plus its table); `--export-timeline edit.fcpxml\|.xml\|.edl\|.otio` (2.1) writes the cut as an editor timeline for Final Cut, DaVinci Resolve or Premiere instead of rendering it (`.xml` is Final Cut Pro 7 XML / XMEML, which Premiere imports natively) — clips, speed, dissolves, linked clip audio, the music bed and chapter markers carry over; in `.xml`, when only one side of a picture dissolve has sound, that sound is cut rather than crossfaded and timeline `notes` says so, while `not_exported` names what stays behind; `--compare-project OLD.json` checks the render against the previous one with the change scope read from the two projects (a cue, a layer, a trim at either end, a whole-file setting) and refuses an edit no span states; one uncut clip with only fit, captions and loudness before a platform export (a `--template` with `--cues` and no logo or title) is encoded once, and `render_path` says `fused` or `staged` and `render_path_reason` why (`--staged` keeps one file per stage) |
 | `batch.py` | Apply a step recipe or a project to a folder with a content-hash cache; `--watch`; `--jobs N` processes several files at once under one shared `--timeout`. A step that writes must name `{out}` or its own `-o`/`--output`: one that writes its default output instead is refused (`step_writes_without_out`) |
 | `multicam.py` | Align any number of cameras and recorders by audio (with drift correction) and cut between them from a switch list; `--switch energy` auto-cuts to whichever camera is loudest at that moment instead of a hand-built list (audio level as a stand-in for who is talking: there is no speaker identification, so it needs each speaker on their own camera's mic), with `--min-shot` (minimum shot length) and `--edl` (write a plain START-END cut list, not a CMX EDL; for Premiere/Resolve use `--write-project` then `render.py --export-timeline`) |
 | `verify.py` | Run the toolchain on real device files and report PASS / FAIL per step |
@@ -863,11 +839,20 @@ Releases are frequent (often several a week). Use the update method that matches
 grep '"version"' ~/.claude/skills/ffmpeg-skill/package.json   # the version installed (Cursor: ~/.cursor/skills, Codex: ~/.agents/skills)
 npm view ffmpeg-skill version                                  # the latest release
 npx ffmpeg-skill@latest setup                                   # install or refresh for each detected agent home; if FFmpeg is missing, may run the system package manager
-npx ffmpeg-skill@latest setup --no-ffmpeg                       # same without a package manager; still runs doctor (nonzero if FFmpeg is missing)
+npx ffmpeg-skill@latest setup --preview                         # list skill destinations and the FFmpeg action; do not install or run doctor
+npx ffmpeg-skill@latest setup --no-ffmpeg                       # install the skill without a package manager; still runs doctor (nonzero if FFmpeg is missing)
 npx ffmpeg-skill@latest --cursor                                # one home agent without setup (also --claude, --codex); skips doctor
 npx ffmpeg-skill@latest --project                               # run from the same project directory
 npx ffmpeg-skill@latest --dir ./my-skills                        # use the same parent directory as before
 ```
+
+On managed machines, start with `setup --preview` to see the selected skill directories and
+the package-manager action, if any. It checks whether `ffmpeg -version` runs but does not
+write skill files, run a package manager, or run `doctor`. Add `--no-ffmpeg` to preview an
+installation that will not use a package manager. `npx` itself can fetch the npm package before
+the preview starts. To check an already installed or unpacked package offline, run
+`node /path/to/ffmpeg-skill/bin/install.js setup --preview`. Once approved, omit `--preview`
+to perform the installation.
 
 For plugin and extension installs:
 
